@@ -1022,23 +1022,50 @@ async function renderModernGoogleSearchHtml(targetUrl, workerOrigin) {
     : `<div class="g-empty">「<b>${escapeHtml(q)}</b>」に一致する検索結果が見つかりませんでした。別のキーワードをお試しください。</div>`;
 
   const imagesHtml = imageResults.length
-    ? `<div class="g-img-grid" id="g-img-grid">${imageResults
-        .map(
-          (img) => `
-        <a href="${escapeHtml(img.purl)}" class="g-img-card" title="${escapeHtml(img.title)}">
-          <div class="g-img-thumb-box">
-            <img src="${escapeHtml(img.turl)}" alt="${escapeHtml(img.title)}" loading="lazy" onerror="this.onerror=null;this.src='${escapeHtml(img.murl)}'" />
+    ? `<div class="g-img-layout" id="g-img-layout">
+        <div class="g-img-col">
+          <div class="g-img-grid" id="g-img-grid">${imageResults
+            .map(
+              (img) => `
+            <button type="button" class="g-img-card" title="${escapeHtml(img.title)}" data-purl="${escapeHtml(img.purl)}" data-murl="${escapeHtml(img.murl)}" data-turl="${escapeHtml(img.turl)}" data-title="${escapeHtml(img.title)}" data-domain="${escapeHtml(img.domain)}">
+              <div class="g-img-thumb-box">
+                <img src="${escapeHtml(img.turl)}" alt="${escapeHtml(img.title)}" loading="lazy" onerror="this.onerror=null;this.src='${escapeHtml(img.murl)}'" />
+              </div>
+              <div class="g-img-meta">
+                <div class="g-img-domain">${escapeHtml(img.domain)}</div>
+                <div class="g-img-title">${escapeHtml(img.title)}</div>
+              </div>
+            </button>`
+            )
+            .join("")}</div>
+          <div class="g-load-more-wrap">
+            <button type="button" id="g-load-more-btn" class="g-load-more-btn">もっと表示</button>
           </div>
-          <div class="g-img-meta">
-            <div class="g-img-domain">${escapeHtml(img.domain)}</div>
-            <div class="g-img-title">${escapeHtml(img.title)}</div>
+        </div>
+        <aside class="g-img-preview" id="g-img-preview" aria-hidden="true">
+          <div class="g-prev-header">
+            <a href="#" id="g-prev-site-link" class="g-prev-site">
+              <img id="g-prev-fav" src="" alt="" class="g-prev-fav" onerror="this.style.display='none'" />
+              <span id="g-prev-domain" class="g-prev-domain"></span>
+            </a>
+            <div class="g-prev-controls">
+              <button type="button" id="g-prev-prev" class="g-prev-icon-btn" title="前の画像">&#8249;</button>
+              <button type="button" id="g-prev-next" class="g-prev-icon-btn" title="次の画像">&#8250;</button>
+              <button type="button" id="g-prev-close" class="g-prev-icon-btn" title="閉じる">&times;</button>
+            </div>
           </div>
-        </a>`
-        )
-        .join("")}</div>
-        <div class="g-load-more-wrap">
-          <button type="button" id="g-load-more-btn" class="g-load-more-btn">もっと表示</button>
-        </div>`
+          <a href="#" id="g-prev-img-link" class="g-prev-stage" title="押すとこのページを開きます">
+            <img id="g-prev-img" src="" alt="" />
+          </a>
+          <div class="g-prev-footer">
+            <div class="g-prev-title-row">
+              <a href="#" id="g-prev-title" class="g-prev-title"></a>
+              <a href="#" id="g-prev-visit" class="g-prev-visit-btn">移動 &rsaquo;</a>
+            </div>
+            <div class="g-prev-hint">画像または「移動」を押すとページを開きます</div>
+          </div>
+        </aside>
+      </div>`
     : `<div class="g-empty">画像が見つかりませんでした。</div>`;
 
   const videosHtml = videoResults.length
@@ -1199,14 +1226,37 @@ async function renderModernGoogleSearchHtml(targetUrl, workerOrigin) {
     .g-page-num.active .g-page-digit { color: #202124; font-weight: 700; }
     .g-page-nav { font-size: 14px; color: #1a73e8; padding: 6px 10px; border-radius: 6px; }
     .g-page-nav:hover { background: #e8f0fe; }
-    .g-img-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(195px, 1fr)); gap: 16px; }
-    .g-img-card { display: flex; flex-direction: column; border-radius: 12px; overflow: hidden; border: 1px solid #ebebeb; background: #fff; transition: transform 0.15s, box-shadow 0.15s; }
+    .g-img-layout { display: flex; gap: 24px; align-items: flex-start; }
+    .g-img-col { flex: 1; min-width: 0; }
+    .g-img-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(185px, 1fr)); gap: 14px; }
+    .g-img-card { display: flex; flex-direction: column; width: 100%; padding: 0; text-align: left; font-family: inherit; cursor: pointer; border-radius: 12px; overflow: hidden; border: 1px solid #ebebeb; background: #fff; transition: transform 0.15s, box-shadow 0.15s, border-color 0.15s; }
     .g-img-card:hover { transform: translateY(-2px); box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1); }
-    .g-img-thumb-box { height: 155px; background: #f1f3f4; overflow: hidden; }
+    .g-img-card.selected { border-color: #1a73e8; box-shadow: 0 0 0 2px #1a73e8; }
+    .g-img-thumb-box { width: 100%; height: 155px; background: #f1f3f4; overflow: hidden; }
     .g-img-thumb-box img { width: 100%; height: 100%; object-fit: cover; display: block; }
-    .g-img-meta { padding: 8px 10px; }
+    .g-img-meta { width: 100%; padding: 8px 10px; }
     .g-img-domain { font-size: 11px; color: #5f6368; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .g-img-title { font-size: 12.5px; color: #202124; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .g-img-preview { display: none; width: 400px; flex-shrink: 0; position: sticky; top: 120px; max-height: calc(100vh - 136px); background: #202124; color: #e8eaed; border-radius: 18px; border: 1px solid #3c4043; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.24); overflow: hidden; flex-direction: column; }
+    .g-img-layout.has-preview .g-img-preview { display: flex; }
+    .g-prev-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 14px; border-bottom: 1px solid #303134; }
+    .g-prev-site { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 13.5px; font-weight: 500; color: #e8eaed; }
+    .g-prev-site:hover .g-prev-domain { text-decoration: underline; }
+    .g-prev-fav { width: 18px; height: 18px; border-radius: 50%; background: #fff; flex-shrink: 0; }
+    .g-prev-domain { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .g-prev-controls { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+    .g-prev-icon-btn { width: 30px; height: 30px; border-radius: 50%; border: none; background: transparent; color: #bdc1c6; font-size: 20px; line-height: 1; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; transition: background 0.15s, color 0.15s; }
+    .g-prev-icon-btn:hover:not(:disabled) { background: rgba(255, 255, 255, 0.12); color: #ffffff; }
+    .g-prev-icon-btn:disabled { opacity: 0.35; cursor: default; }
+    .g-prev-stage { display: flex; align-items: center; justify-content: center; background: #171717; padding: 12px; min-height: 220px; max-height: 360px; overflow: hidden; cursor: pointer; }
+    .g-prev-stage img { max-width: 100%; max-height: 336px; object-fit: contain; border-radius: 8px; display: block; }
+    .g-prev-footer { padding: 14px 16px 16px; display: flex; flex-direction: column; gap: 8px; }
+    .g-prev-title-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .g-prev-title { flex: 1; min-width: 0; font-size: 14.5px; font-weight: 500; line-height: 1.4; color: #e8eaed; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+    .g-prev-title:hover { text-decoration: underline; }
+    .g-prev-visit-btn { flex-shrink: 0; display: inline-flex; align-items: center; gap: 4px; padding: 8px 16px; border-radius: 20px; background: #a8c7fa; color: #062e6f; font-size: 13px; font-weight: 600; white-space: nowrap; transition: background 0.15s; }
+    .g-prev-visit-btn:hover { background: #d3e3fd; }
+    .g-prev-hint { font-size: 11.5px; color: #9aa0a6; }
     .g-vid-list { display: flex; flex-direction: column; gap: 18px; max-width: 720px; }
     .g-vid-card { display: flex; gap: 16px; padding: 10px; border-radius: 12px; border: 1px solid #ebebeb; transition: background 0.15s; }
     .g-vid-card:hover { background: #f8f9fa; }
@@ -1267,6 +1317,9 @@ async function renderModernGoogleSearchHtml(targetUrl, workerOrigin) {
       .g-columns, .g-aim-layout { flex-direction: column; }
       .g-kp, .g-aim-sources { width: 100%; }
       .g-related-grid { grid-template-columns: 1fr; }
+      .g-img-preview { position: fixed; left: 12px; right: 12px; bottom: 12px; top: auto; width: auto; max-height: 76vh; z-index: 80; }
+      .g-prev-stage { min-height: 170px; max-height: 240px; }
+      .g-prev-stage img { max-height: 220px; }
     }
   </style>
 </head>
@@ -1408,6 +1461,128 @@ async function renderModernGoogleSearchHtml(targetUrl, workerOrigin) {
         });
       }
 
+      if (mode === "isch") {
+        var imgLayout = document.getElementById("g-img-layout");
+        var imgGridEl = document.getElementById("g-img-grid");
+        var prevBox = document.getElementById("g-img-preview");
+        var prevSiteLink = document.getElementById("g-prev-site-link");
+        var prevFav = document.getElementById("g-prev-fav");
+        var prevDomain = document.getElementById("g-prev-domain");
+        var prevImgLink = document.getElementById("g-prev-img-link");
+        var prevImg = document.getElementById("g-prev-img");
+        var prevTitle = document.getElementById("g-prev-title");
+        var prevVisit = document.getElementById("g-prev-visit");
+        var prevBtnPrev = document.getElementById("g-prev-prev");
+        var prevBtnNext = document.getElementById("g-prev-next");
+        var prevBtnClose = document.getElementById("g-prev-close");
+        var selectedCardEl = null;
+
+        function getImgCards() {
+          return imgGridEl ? Array.prototype.slice.call(imgGridEl.querySelectorAll(".g-img-card")) : [];
+        }
+
+        function openImagePreview(card) {
+          if (!card || !imgLayout || !prevBox) return;
+          var cards = getImgCards();
+          var idx = cards.indexOf(card);
+          if (selectedCardEl && selectedCardEl !== card) {
+            selectedCardEl.classList.remove("selected");
+          }
+          selectedCardEl = card;
+          card.classList.add("selected");
+
+          var purl = card.getAttribute("data-purl") || "#";
+          var murl = card.getAttribute("data-murl") || "";
+          var turl = card.getAttribute("data-turl") || "";
+          var title = card.getAttribute("data-title") || "";
+          var domain = card.getAttribute("data-domain") || "";
+
+          if (prevSiteLink) prevSiteLink.href = purl;
+          if (prevImgLink) prevImgLink.href = purl;
+          if (prevTitle) {
+            prevTitle.href = purl;
+            prevTitle.textContent = title || domain;
+          }
+          if (prevVisit) prevVisit.href = purl;
+          if (prevDomain) prevDomain.textContent = domain;
+          if (prevFav) {
+            if (domain) {
+              prevFav.style.display = "block";
+              prevFav.src = "https://www.google.com/s2/favicons?sz=32&domain=" + encodeURIComponent(domain);
+            } else {
+              prevFav.style.display = "none";
+            }
+          }
+          if (prevImg) {
+            prevImg.alt = title;
+            prevImg.onerror = function() {
+              if (turl && prevImg.src !== turl) {
+                prevImg.onerror = null;
+                prevImg.src = turl;
+              }
+            };
+            prevImg.src = murl || turl;
+          }
+          if (prevBtnPrev) prevBtnPrev.disabled = idx <= 0;
+          if (prevBtnNext) prevBtnNext.disabled = idx < 0 || idx >= cards.length - 1;
+
+          imgLayout.classList.add("has-preview");
+          prevBox.setAttribute("aria-hidden", "false");
+        }
+
+        function closeImagePreview() {
+          if (!imgLayout || !prevBox) return;
+          imgLayout.classList.remove("has-preview");
+          prevBox.setAttribute("aria-hidden", "true");
+          if (selectedCardEl) {
+            selectedCardEl.classList.remove("selected");
+            selectedCardEl = null;
+          }
+        }
+
+        if (imgGridEl) {
+          imgGridEl.addEventListener("click", function(ev) {
+            var target = ev.target;
+            while (target && target !== imgGridEl) {
+              if (target.classList && target.classList.contains("g-img-card")) {
+                ev.preventDefault();
+                openImagePreview(target);
+                return;
+              }
+              target = target.parentElement;
+            }
+          });
+        }
+        if (prevBtnClose) {
+          prevBtnClose.addEventListener("click", closeImagePreview);
+        }
+        if (prevBtnPrev) {
+          prevBtnPrev.addEventListener("click", function() {
+            var cards = getImgCards();
+            var idx = selectedCardEl ? cards.indexOf(selectedCardEl) : -1;
+            if (idx > 0) {
+              openImagePreview(cards[idx - 1]);
+              cards[idx - 1].scrollIntoView({ block: "nearest", behavior: "smooth" });
+            }
+          });
+        }
+        if (prevBtnNext) {
+          prevBtnNext.addEventListener("click", function() {
+            var cards = getImgCards();
+            var idx = selectedCardEl ? cards.indexOf(selectedCardEl) : -1;
+            if (idx >= 0 && idx < cards.length - 1) {
+              openImagePreview(cards[idx + 1]);
+              cards[idx + 1].scrollIntoView({ block: "nearest", behavior: "smooth" });
+            }
+          });
+        }
+        document.addEventListener("keydown", function(ev) {
+          if (ev.key === "Escape" && imgLayout && imgLayout.classList.contains("has-preview")) {
+            closeImagePreview();
+          }
+        });
+      }
+
       var loadMoreBtn = document.getElementById("g-load-more-btn");
       if (loadMoreBtn && (mode === "isch" || mode === "vid")) {
         var seenMoreKeys = {};
@@ -1448,11 +1623,16 @@ async function renderModernGoogleSearchHtml(targetUrl, workerOrigin) {
                     if (!key || seenMoreKeys[key]) return;
                     seenMoreKeys[key] = true;
                     added++;
-                    var a = document.createElement("a");
-                    a.className = "g-img-card";
-                    a.href = img.purl || img.murl || key;
-                    a.title = img.title || "";
-                    a.innerHTML =
+                    var cardBtn = document.createElement("button");
+                    cardBtn.type = "button";
+                    cardBtn.className = "g-img-card";
+                    cardBtn.title = img.title || "";
+                    cardBtn.setAttribute("data-purl", img.purl || img.murl || key);
+                    cardBtn.setAttribute("data-murl", img.murl || img.turl || key);
+                    cardBtn.setAttribute("data-turl", img.turl || img.murl || key);
+                    cardBtn.setAttribute("data-title", img.title || "");
+                    cardBtn.setAttribute("data-domain", img.domain || "");
+                    cardBtn.innerHTML =
                       '<div class="g-img-thumb-box">' +
                         '<img src="' + escapeHtmlClient(img.turl || img.murl) + '" alt="' + escapeHtmlClient(img.title || "") + '" loading="lazy" onerror="this.onerror=null;this.src=\\'' + escapeHtmlClient(img.murl || img.turl) + '\\'" />' +
                       '</div>' +
@@ -1460,7 +1640,7 @@ async function renderModernGoogleSearchHtml(targetUrl, workerOrigin) {
                         '<div class="g-img-domain">' + escapeHtmlClient(img.domain || "") + '</div>' +
                         '<div class="g-img-title">' + escapeHtmlClient(img.title || "") + '</div>' +
                       '</div>';
-                    grid.appendChild(a);
+                    grid.appendChild(cardBtn);
                   });
                 }
                 if (typeof data.nextOffset === "number") {
