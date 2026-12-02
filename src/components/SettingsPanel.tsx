@@ -103,8 +103,8 @@ export default function SettingsPanel({
     langDesc: isJa ? "ブラウザのメニューや新規タブの表示言語です。" : "Choose your primary interface language.",
     searchEngine: isJa ? "既定の検索エンジン (Search Engine)" : "Default Search Engine",
     searchEngineDesc: isJa
-      ? "キーワード検索時に使用する検索エンジンを選択します（Googleや外部サイトへの不意な転送を回避できます）。"
-      : "Choose your preferred search engine for queries and address bar inputs.",
+      ? "キーワード検索時に使用する検索エンジン（Google / Yahoo! JAPAN）を選択します。"
+      : "Choose your preferred search engine (Google or Yahoo! JAPAN).",
     proxySetting: isJa ? "バイパスプロキシ (Proxy Worker URL)" : "Bypass Proxy (Worker URL)",
     proxyDesc: isJa
       ? "Cloudflare Workers等のプロキシURL（例: https://shrill-union-5557.mozunbu0123.workers.dev）を設定すると、外部拒否サイトも解除して読み込みます。未設定時は内蔵プロキシを使用します。"

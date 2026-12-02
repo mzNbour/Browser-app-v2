@@ -21,7 +21,7 @@ export interface FavoriteItem {
 export type TabLayout = "horizontal" | "vertical";
 export type AppTheme = "classic" | "light" | "midnight" | "sunset";
 export type AppLang = "ja" | "en";
-export type SearchEngine = "duckduckgo" | "google" | "bing" | "yahoo";
+export type SearchEngine = "google" | "yahoo";
 export type BrowserDesign = "firefox" | "chrome";
 
 export interface AppSettings {

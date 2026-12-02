@@ -95,7 +95,7 @@ export default function App() {
           browserDesign: parsed.browserDesign === "chrome" ? "chrome" : "firefox",
           showBookmarksBar: parsed.showBookmarksBar !== false,
           customProxyUrl: parsed.customProxyUrl || defaultProxy,
-          searchEngine: parsed.searchEngine || "google",
+          searchEngine: parsed.searchEngine === "yahoo" ? "yahoo" : "google",
         };
       } catch (e) {
         // ignore

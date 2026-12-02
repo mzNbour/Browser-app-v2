@@ -20,24 +20,6 @@ export const SEARCH_ENGINES: Record<SearchEngine, SearchEngineInfo> = {
     placeholderJa: "Google で検索、または URL を入力...",
     placeholderEn: "Search Google or enter URL...",
   },
-  duckduckgo: {
-    id: "duckduckgo",
-    name: "DuckDuckGo",
-    shortName: "DDG",
-    badge: "🦆",
-    badgeBg: "bg-orange-500/20 text-orange-400 border-orange-500/30",
-    placeholderJa: "DuckDuckGo で検索、または URL を入力...",
-    placeholderEn: "Search DuckDuckGo or enter URL...",
-  },
-  bing: {
-    id: "bing",
-    name: "Microsoft Bing",
-    shortName: "Bing",
-    badge: "b",
-    badgeBg: "bg-teal-500/20 text-teal-400 border-teal-500/30",
-    placeholderJa: "Bing で検索、または URL を入力...",
-    placeholderEn: "Search Bing or enter URL...",
-  },
   yahoo: {
     id: "yahoo",
     name: "Yahoo! JAPAN",
@@ -153,24 +135,12 @@ export function buildSearchUrl(
 ): string {
   const q = encodeURIComponent(query.trim());
   const hl = lang === "en" ? "en" : "ja";
-  switch (engine) {
-    case "google":
-      return `https://www.google.com/search?q=${q}&hl=${hl}&ie=UTF-8&oe=UTF-8`;
-    case "bing":
-      return hl === "ja"
-        ? `https://www.bing.com/search?q=${q}&mkt=ja-JP&setlang=ja&cc=JP`
-        : `https://www.bing.com/search?q=${q}&mkt=en-US`;
-    case "yahoo":
-      return hl === "ja"
-        ? `https://search.yahoo.co.jp/search?p=${q}&fl=1`
-        : `https://search.yahoo.co.jp/search?p=${q}`;
-    case "duckduckgo":
-    default:
-      // HTML版DuckDuckGoはJS制限やCORSに縛られず、iframe内でも確実に最速で検索結果を描画します
-      return hl === "ja"
-        ? `https://html.duckduckgo.com/html/?q=${q}&kl=jp-jp`
-        : `https://html.duckduckgo.com/html/?q=${q}`;
+  if (engine === "yahoo") {
+    return hl === "ja"
+      ? `https://search.yahoo.co.jp/search?p=${q}&fl=1`
+      : `https://search.yahoo.co.jp/search?p=${q}`;
   }
+  return `https://www.google.com/search?q=${q}&hl=${hl}&ie=UTF-8&oe=UTF-8`;
 }
 
 /**
@@ -186,7 +156,8 @@ export function deriveTitleFromUrl(urlStr: string): string {
     // Google
     if (/^google\.[a-z.]+$/i.test(host)) {
       const q = (u.searchParams.get("q") || "").trim();
-      if (q) return `${q} - Google 検索`;
+      const isAiMode = u.searchParams.get("udm") === "50" || u.searchParams.get("tbm") === "aim";
+      if (q) return isAiMode ? `${q} - Google AI モード` : `${q} - Google 検索`;
       return "Google";
     }
 

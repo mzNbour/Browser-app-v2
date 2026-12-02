@@ -3,6 +3,7 @@ import http from "http";
 import path from "path";
 import { createServer as createViteServer } from "vite";
 import dotenv from "dotenv";
+import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 
 dotenv.config();
 
@@ -307,6 +308,104 @@ app.get("/api/youtube/video", async (req, res) => {
 });
 
 // ============================================================================
+// Google AI Mode (Gemini API + Google Search Grounding)
+// ============================================================================
+function getGeminiClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) return null;
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        "User-Agent": "aistudio-build",
+      },
+    },
+  });
+}
+
+app.post("/api/ai-mode", async (req, res) => {
+  try {
+    const ai = getGeminiClient();
+    if (!ai) {
+      return res.status(503).json({
+        error: "GEMINI_API_KEY が設定されていないため、AI モードを利用できません。",
+      });
+    }
+
+    const hl = req.body?.hl === "en" ? "en" : "ja";
+    const rawMessages = Array.isArray(req.body?.messages) ? req.body.messages : [];
+    const contents = rawMessages
+      .filter((m: any) => m && typeof m.text === "string" && m.text.trim())
+      .map((m: any) => ({
+        role: m.role === "model" ? "model" : "user",
+        parts: [{ text: m.text.trim() }],
+      }));
+
+    if (contents.length === 0) {
+      return res.status(400).json({ error: "Query is required" });
+    }
+
+    const stream = await ai.models.generateContentStream({
+      model: "gemini-4-hydrogen",
+      contents,
+      config: {
+        systemInstruction:
+          hl === "en"
+            ? "You are Google AI Mode. Give a fast, concise, well-structured answer in Markdown (brief summary and bullet points) grounded in up-to-date web search results."
+            : "あなたは Google の AI モードです。最新のWeb検索結果をもとに、要点まとめと箇条書きを使った簡潔で分かりやすい日本語の Markdown 形式で素早く回答してください。",
+        tools: [{ googleSearch: {} }],
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      },
+    });
+
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.flushHeaders?.();
+
+    const sources: { title: string; url: string }[] = [];
+    const seen = new Set<string>();
+
+    for await (const chunk of stream) {
+      const textChunk = chunk.text || "";
+      if (textChunk) {
+        res.write(`data: ${JSON.stringify({ type: "chunk", text: textChunk })}\n\n`);
+      }
+      const rawChunks = chunk.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+      for (const gc of rawChunks as any[]) {
+        const uri = gc?.web?.uri;
+        if (uri && /^https?:\/\//i.test(uri) && !seen.has(uri)) {
+          seen.add(uri);
+          sources.push({
+            title: gc?.web?.title || getDomainName(uri),
+            url: uri,
+          });
+        }
+      }
+    }
+
+    res.write(`data: ${JSON.stringify({ type: "sources", sources: sources.slice(0, 12) })}\n\n`);
+    res.write(`data: ${JSON.stringify({ type: "done" })}\n\n`);
+    return res.end();
+  } catch (err: any) {
+    console.error("AI Mode error:", err);
+    if (!res.headersSent) {
+      return res.status(500).json({
+        error: err?.message || "AI モードの応答生成に失敗しました。",
+      });
+    }
+    res.write(
+      `data: ${JSON.stringify({
+        type: "error",
+        error: err?.message || "AI モードの応答生成に失敗しました。",
+      })}\n\n`
+    );
+    return res.end();
+  }
+});
+
+// ============================================================================
 // Google Autocomplete (リアルタイム検索候補)
 // ============================================================================
 app.get("/api/google-suggest", async (req, res) => {
@@ -566,6 +665,52 @@ async function fetchBingWebFallback(query: string, start: number, hl: string): P
   }
 }
 
+async function fetchYahooImages(query: string, start: number, hl: string): Promise<ImageResultItem[]> {
+  try {
+    const b = Math.max(1, start + 1);
+    const resp = await fetch(
+      `https://search.yahoo.co.jp/image/search?p=${encodeURIComponent(query)}&ei=UTF-8&b=${b}`,
+      {
+        headers: {
+          "User-Agent": MODERN_CHROME_UA,
+          "Accept-Language": hl === "en" ? "en-US,en;q=0.9" : "ja-JP,ja;q=0.9,en;q=0.3",
+        },
+      }
+    );
+    const html = await resp.text();
+    const nextMatch = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
+    if (!nextMatch) return [];
+
+    const json = JSON.parse(nextMatch[1]);
+    const algos = json?.props?.initialProps?.pageProps?.algos;
+    if (!Array.isArray(algos)) return [];
+
+    const filterCn = shouldFilterChineseSites(query, hl);
+    const items: ImageResultItem[] = [];
+    const seen = new Set<string>();
+
+    for (const a of algos) {
+      const turl = a?.thumbnail?.url || a?.imageSrc || a?.main?.url || "";
+      const murl = a?.original?.url || a?.main?.url || a?.imageSrc || turl;
+      const purl = a?.refererUrl || a?.shareUrl || murl;
+      const title = decodeHtmlEntities(a?.title || query);
+      if (!turl || !purl || seen.has(turl)) continue;
+      if (filterCn && isChineseOrTaiwaneseResult(purl, title, "")) continue;
+      seen.add(turl);
+      items.push({
+        murl,
+        turl,
+        purl,
+        title,
+        domain: a?.refererDomain || getDomainName(purl),
+      });
+    }
+    return items.slice(0, 36);
+  } catch {
+    return [];
+  }
+}
+
 async function fetchBingImages(query: string, start: number, hl: string): Promise<ImageResultItem[]> {
   try {
     const first = Math.max(1, start + 1);
@@ -749,7 +894,9 @@ async function renderModernGoogleSearchHtml(targetUrl: URL): Promise<string> {
   const rawTbm = targetUrl.searchParams.get("tbm") || "";
   const rawUdm = targetUrl.searchParams.get("udm") || "";
   const mode =
-    rawTbm === "isch" || rawUdm === "2"
+    rawTbm === "aim" || rawUdm === "50"
+      ? "aim"
+      : rawTbm === "isch" || rawUdm === "2"
       ? "isch"
       : rawTbm === "vid" || rawUdm === "7"
       ? "vid"
@@ -767,8 +914,13 @@ async function renderModernGoogleSearchHtml(targetUrl: URL): Promise<string> {
   let videoResults: YoutubeVideoItem[] = [];
   let newsResults: NewsResultItem[] = [];
 
-  if (mode === "isch") {
-    imageResults = await fetchBingImages(q, start, hl);
+  if (mode === "aim") {
+    // AI Mode fetches dynamically from /api/ai-mode on the client side for instant UI & follow-ups
+  } else if (mode === "isch") {
+    imageResults = await fetchYahooImages(q, start, hl);
+    if (imageResults.length === 0) {
+      imageResults = await fetchBingImages(q, start, hl);
+    }
   } else if (mode === "vid") {
     videoResults = await searchYoutubeVideos(q, hl);
   } else if (mode === "nws") {
@@ -805,7 +957,11 @@ async function renderModernGoogleSearchHtml(targetUrl: URL): Promise<string> {
     const u = new URL(`${origin}/search`);
     u.searchParams.set("q", q);
     u.searchParams.set("hl", hl);
-    if (tabMode !== "all") u.searchParams.set("tbm", tabMode);
+    if (tabMode === "aim") {
+      u.searchParams.set("udm", "50");
+    } else if (tabMode !== "all") {
+      u.searchParams.set("tbm", tabMode);
+    }
     return u.toString();
   };
 
@@ -865,7 +1021,7 @@ async function renderModernGoogleSearchHtml(targetUrl: URL): Promise<string> {
           (img) => `
         <a href="${escapeHtml(img.purl)}" class="g-img-card" title="${escapeHtml(img.title)}">
           <div class="g-img-thumb-box">
-            <img src="${escapeHtml(img.turl)}" alt="${escapeHtml(img.title)}" loading="lazy" onerror="this.src='${escapeHtml(img.murl)}'" />
+            <img src="${escapeHtml(img.turl)}" alt="${escapeHtml(img.title)}" loading="lazy" onerror="this.onerror=null;this.src='${escapeHtml(img.murl)}'" />
           </div>
           <div class="g-img-meta">
             <div class="g-img-domain">${escapeHtml(img.domain)}</div>
@@ -1467,10 +1623,213 @@ async function renderModernGoogleSearchHtml(targetUrl: URL): Promise<string> {
       color: #4d5156;
       font-size: 15px;
     }
+    .g-tab-ai {
+      gap: 6px;
+    }
+    .g-tab-ai.active {
+      color: #1967d2;
+      border-bottom-color: #6b4fbb;
+    }
+    .g-aim-layout {
+      display: flex;
+      gap: 32px;
+      align-items: flex-start;
+    }
+    .g-aim-main {
+      flex: 1;
+      max-width: 740px;
+      min-width: 0;
+    }
+    .g-aim-thread {
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+    .g-aim-user-msg {
+      align-self: flex-end;
+      background: #e8f0fe;
+      color: #174ea6;
+      padding: 10px 16px;
+      border-radius: 18px 18px 4px 18px;
+      font-size: 15px;
+      font-weight: 500;
+      max-width: 85%;
+    }
+    .g-aim-card {
+      background: linear-gradient(180deg, #f8faff 0%, #ffffff 100%);
+      border: 1px solid #d2e3fc;
+      border-radius: 16px;
+      padding: 20px 22px;
+      box-shadow: 0 2px 10px rgba(26, 115, 232, 0.06);
+    }
+    .g-aim-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      color: #1a73e8;
+      margin-bottom: 12px;
+    }
+    .g-aim-body {
+      font-size: 15px;
+      line-height: 1.72;
+      color: #202124;
+      word-break: break-word;
+    }
+    .g-aim-body h1, .g-aim-body h2, .g-aim-body h3 {
+      margin: 14px 0 8px;
+      font-size: 17px;
+      font-weight: 600;
+      color: #1a1b1e;
+    }
+    .g-aim-body p {
+      margin: 0 0 10px;
+    }
+    .g-aim-body ul, .g-aim-body ol {
+      margin: 6px 0 12px;
+      padding-left: 22px;
+    }
+    .g-aim-body li {
+      margin-bottom: 5px;
+    }
+    .g-aim-body code {
+      background: #f1f3f4;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-family: monospace;
+      font-size: 13px;
+    }
+    .g-aim-body pre {
+      background: #202124;
+      color: #f8f9fa;
+      padding: 12px 14px;
+      border-radius: 10px;
+      overflow-x: auto;
+      font-size: 13px;
+    }
+    .g-aim-body pre code {
+      background: transparent;
+      padding: 0;
+      color: inherit;
+    }
+    .g-aim-body a {
+      color: #1a73e8;
+      text-decoration: underline;
+    }
+    .g-aim-skeleton {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .g-aim-shimmer {
+      height: 14px;
+      border-radius: 7px;
+      background: linear-gradient(90deg, #e8f0fe 25%, #f1f3f4 50%, #e8f0fe 75%);
+      background-size: 200% 100%;
+      animation: g-shimmer 1.4s infinite;
+    }
+    @keyframes g-shimmer {
+      0% { background-position: 200% 0; }
+      100% { background-position: -200% 0; }
+    }
+    .g-aim-followup {
+      margin-top: 20px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      background: #ffffff;
+      border: 1px solid #dadce0;
+      border-radius: 26px;
+      padding: 6px 8px 6px 18px;
+      box-shadow: 0 2px 8px rgba(32, 33, 36, 0.08);
+    }
+    .g-aim-followup input {
+      flex: 1;
+      border: none;
+      outline: none;
+      font-size: 15px;
+      color: #202124;
+      min-width: 0;
+    }
+    .g-aim-followup button {
+      background: #1a73e8;
+      color: #fff;
+      border: none;
+      border-radius: 20px;
+      padding: 8px 18px;
+      font-size: 13.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .g-aim-followup button:disabled {
+      opacity: 0.55;
+      cursor: default;
+    }
+    .g-aim-sources {
+      width: 320px;
+      flex-shrink: 0;
+      border: 1px solid #dadce0;
+      border-radius: 16px;
+      padding: 16px;
+      background: #ffffff;
+    }
+    .g-aim-sources-title {
+      font-size: 14px;
+      font-weight: 600;
+      color: #202124;
+      margin: 0 0 12px;
+    }
+    .g-aim-source-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .g-aim-source-card {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 10px;
+      border-radius: 10px;
+      background: #f8f9fa;
+      border: 1px solid #ebebeb;
+      transition: background 0.15s;
+    }
+    .g-aim-source-card:hover {
+      background: #e8f0fe;
+    }
+    .g-aim-source-fav {
+      width: 16px;
+      height: 16px;
+      border-radius: 4px;
+      margin-top: 2px;
+      flex-shrink: 0;
+    }
+    .g-aim-source-name {
+      font-size: 13px;
+      font-weight: 500;
+      color: #1a0dab;
+      line-height: 1.35;
+    }
+    .g-aim-source-domain {
+      font-size: 11px;
+      color: #5f6368;
+      margin-top: 2px;
+      word-break: break-all;
+    }
+    .g-aim-error {
+      color: #c5221f;
+      background: #fce8e6;
+      border: 1px solid #f6aea9;
+      padding: 12px 14px;
+      border-radius: 10px;
+      font-size: 13.5px;
+      line-height: 1.5;
+    }
     @media (max-width: 960px) {
       .g-tabs, .g-main { padding-left: 20px; padding-right: 20px; }
-      .g-columns { flex-direction: column; }
-      .g-kp { width: 100%; }
+      .g-columns, .g-aim-layout { flex-direction: column; }
+      .g-kp, .g-aim-sources { width: 100%; }
       .g-related-grid { grid-template-columns: 1fr; }
     }
   </style>
@@ -1484,7 +1843,7 @@ async function renderModernGoogleSearchHtml(targetUrl: URL): Promise<string> {
       <div class="g-search-wrap">
         <form action="${escapeHtml(`${origin}/search`)}" method="GET" class="g-search-form" id="g-search-form">
           <input type="hidden" name="hl" value="${escapeHtml(hl)}" />
-          ${mode !== "all" ? `<input type="hidden" name="tbm" value="${escapeHtml(mode)}" />` : ""}
+          ${mode === "aim" ? `<input type="hidden" name="udm" value="50" />` : mode !== "all" ? `<input type="hidden" name="tbm" value="${escapeHtml(mode)}" />` : ""}
           <input
             type="text"
             name="q"
@@ -1492,7 +1851,7 @@ async function renderModernGoogleSearchHtml(targetUrl: URL): Promise<string> {
             class="g-search-input"
             value="${escapeHtml(q)}"
             autocomplete="off"
-            placeholder="Google で検索..."
+            placeholder="${mode === "aim" ? "AI モードで質問・検索..." : "Google で検索..."}"
           />
           <button type="button" class="g-clear-btn" id="g-clear-btn" title="クリア">&times;</button>
           <span class="g-divider"></span>
@@ -1504,6 +1863,7 @@ async function renderModernGoogleSearchHtml(targetUrl: URL): Promise<string> {
       </div>
     </div>
     <nav class="g-tabs">
+      <a href="${escapeHtml(makeTabUrl("aim"))}" class="g-tab g-tab-ai ${mode === "aim" ? "active" : ""}">✨ AI モード</a>
       <a href="${escapeHtml(makeTabUrl("all"))}" class="g-tab ${mode === "all" ? "active" : ""}">すべて</a>
       <a href="${escapeHtml(makeTabUrl("isch"))}" class="g-tab ${mode === "isch" ? "active" : ""}">画像</a>
       <a href="${escapeHtml(makeTabUrl("vid"))}" class="g-tab ${mode === "vid" ? "active" : ""}">動画</a>
@@ -1512,9 +1872,25 @@ async function renderModernGoogleSearchHtml(targetUrl: URL): Promise<string> {
   </header>
 
   <main class="g-main">
-    <div class="g-stats">検索時間: ${escapeHtml(elapsed)} 秒</div>
+    <div class="g-stats">${mode === "aim" ? "Google AI モード (Gemini + Web 検索グラウンディング)" : `検索時間: ${escapeHtml(elapsed)} 秒`}</div>
     ${
-      mode === "isch"
+      mode === "aim"
+        ? `<div class="g-aim-layout">
+            <div class="g-aim-main">
+              <div class="g-aim-thread" id="g-aim-thread"></div>
+              <form class="g-aim-followup" id="g-aim-followup-form" data-no-intercept="true">
+                <input type="text" id="g-aim-followup-input" placeholder="続けて質問する..." autocomplete="off" />
+                <button type="submit" id="g-aim-followup-btn">送信</button>
+              </form>
+            </div>
+            <aside class="g-aim-sources" id="g-aim-sources">
+              <h3 class="g-aim-sources-title">参照元サイト</h3>
+              <div class="g-aim-source-list" id="g-aim-source-list">
+                <div style="font-size:12.5px;color:#70757a;">関連ソースを読み込んでいます...</div>
+              </div>
+            </aside>
+          </div>`
+        : mode === "isch"
         ? imagesHtml
         : mode === "vid"
         ? videosHtml
@@ -1539,6 +1915,7 @@ async function renderModernGoogleSearchHtml(targetUrl: URL): Promise<string> {
       var origin = ${JSON.stringify(origin)};
       var hl = ${JSON.stringify(hl)};
       var mode = ${JSON.stringify(mode)};
+      var initialQuery = ${JSON.stringify(q)};
 
       if (clearBtn && input) {
         clearBtn.addEventListener("click", function() {
@@ -1572,7 +1949,8 @@ async function renderModernGoogleSearchHtml(targetUrl: URL): Promise<string> {
                   div.textContent = item;
                   div.addEventListener("mousedown", function(ev) {
                     ev.preventDefault();
-                    var url = origin + "/search?q=" + encodeURIComponent(item) + "&hl=" + encodeURIComponent(hl) + (mode !== "all" ? "&tbm=" + encodeURIComponent(mode) : "");
+                    var suffix = mode === "aim" ? "&udm=50" : (mode !== "all" ? "&tbm=" + encodeURIComponent(mode) : "");
+                    var url = origin + "/search?q=" + encodeURIComponent(item) + "&hl=" + encodeURIComponent(hl) + suffix;
                     window.parent.postMessage({ type: "IFRAME_NAVIGATE", url: url }, "*");
                   });
                   suggestBox.appendChild(div);
@@ -1585,6 +1963,232 @@ async function renderModernGoogleSearchHtml(targetUrl: URL): Promise<string> {
         input.addEventListener("blur", function() {
           setTimeout(function() { suggestBox.style.display = "none"; }, 150);
         });
+      }
+
+      if (mode === "aim") {
+        var threadEl = document.getElementById("g-aim-thread");
+        var sourceListEl = document.getElementById("g-aim-source-list");
+        var followupForm = document.getElementById("g-aim-followup-form");
+        var followupInput = document.getElementById("g-aim-followup-input");
+        var followupBtn = document.getElementById("g-aim-followup-btn");
+        var conversation = [];
+
+        function escapeHtmlClient(s) {
+          return String(s || "")
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;")
+            .replace(/'/g, "&#39;");
+        }
+
+        function renderMarkdownSafe(md) {
+          var escaped = escapeHtmlClient(md);
+          escaped = escaped.replace(/\`\`\`([\\s\\S]*?)\`\`\`/g, function(_, code) {
+            return "<pre><code>" + code.trim() + "</code></pre>";
+          });
+          escaped = escaped.replace(/\`([^\`]+)\`/g, "<code>$1</code>");
+          escaped = escaped.replace(/\\[([^\\]]+)\\]\\((https?:\\/\\/[^)\\s]+)\\)/g, function(_, label, href) {
+            return '<a href="' + href + '">' + label + "</a>";
+          });
+          escaped = escaped.replace(/\\*\\*([^*]+)\\*\\*/g, "<strong>$1</strong>");
+          var lines = escaped.split(/\\r?\\n/);
+          var html = [];
+          var inUl = false;
+          var inOl = false;
+          for (var i = 0; i < lines.length; i++) {
+            var line = lines[i];
+            if (/^###\\s+/.test(line)) {
+              if (inUl) { html.push("</ul>"); inUl = false; }
+              if (inOl) { html.push("</ol>"); inOl = false; }
+              html.push("<h3>" + line.replace(/^###\\s+/, "") + "</h3>");
+            } else if (/^##\\s+/.test(line)) {
+              if (inUl) { html.push("</ul>"); inUl = false; }
+              if (inOl) { html.push("</ol>"); inOl = false; }
+              html.push("<h2>" + line.replace(/^##\\s+/, "") + "</h2>");
+            } else if (/^#\\s+/.test(line)) {
+              if (inUl) { html.push("</ul>"); inUl = false; }
+              if (inOl) { html.push("</ol>"); inOl = false; }
+              html.push("<h1>" + line.replace(/^#\\s+/, "") + "</h1>");
+            } else if (/^[-*]\\s+/.test(line)) {
+              if (inOl) { html.push("</ol>"); inOl = false; }
+              if (!inUl) { html.push("<ul>"); inUl = true; }
+              html.push("<li>" + line.replace(/^[-*]\\s+/, "") + "</li>");
+            } else if (/^\\d+\\.\\s+/.test(line)) {
+              if (inUl) { html.push("</ul>"); inUl = false; }
+              if (!inOl) { html.push("<ol>"); inOl = true; }
+              html.push("<li>" + line.replace(/^\\d+\\.\\s+/, "") + "</li>");
+            } else if (line.trim() === "") {
+              if (inUl) { html.push("</ul>"); inUl = false; }
+              if (inOl) { html.push("</ol>"); inOl = false; }
+            } else {
+              if (inUl) { html.push("</ul>"); inUl = false; }
+              if (inOl) { html.push("</ol>"); inOl = false; }
+              html.push("<p>" + line + "</p>");
+            }
+          }
+          if (inUl) html.push("</ul>");
+          if (inOl) html.push("</ol>");
+          return html.join("");
+        }
+
+        function updateSources(sources) {
+          if (!sourceListEl) return;
+          if (!Array.isArray(sources) || sources.length === 0) {
+            sourceListEl.innerHTML = '<div style="font-size:12.5px;color:#70757a;">参照元リンクはありません。</div>';
+            return;
+          }
+          sourceListEl.innerHTML = sources.map(function(s) {
+            var domain = "";
+            try { domain = new URL(s.url).hostname.replace(/^www\\./, ""); } catch(e) { domain = s.url; }
+            var fav = "https://www.google.com/s2/favicons?sz=32&domain=" + encodeURIComponent(domain);
+            return '<a href="' + escapeHtmlClient(s.url) + '" class="g-aim-source-card">' +
+              '<img src="' + escapeHtmlClient(fav) + '" class="g-aim-source-fav" alt="" onerror="this.style.display=\\'none\\'" />' +
+              '<div><div class="g-aim-source-name">' + escapeHtmlClient(s.title || domain) + '</div>' +
+              '<div class="g-aim-source-domain">' + escapeHtmlClient(domain) + '</div></div></a>';
+          }).join("");
+        }
+
+        function askAi(promptText) {
+          if (!promptText || !threadEl) return;
+          conversation.push({ role: "user", text: promptText });
+
+          var userDiv = document.createElement("div");
+          userDiv.className = "g-aim-user-msg";
+          userDiv.textContent = promptText;
+          threadEl.appendChild(userDiv);
+
+          var card = document.createElement("div");
+          card.className = "g-aim-card";
+          card.innerHTML = '<div class="g-aim-badge">✨ AI モード</div>' +
+            '<div class="g-aim-skeleton">' +
+            '<div class="g-aim-shimmer" style="width:92%"></div>' +
+            '<div class="g-aim-shimmer" style="width:78%"></div>' +
+            '<div class="g-aim-shimmer" style="width:64%"></div>' +
+            '</div>';
+          threadEl.appendChild(card);
+          if (followupBtn) followupBtn.disabled = true;
+
+          var fullAnswer = "";
+          var bodyEl = null;
+          var hasError = false;
+          var gotSources = false;
+
+          function appendText(delta) {
+            if (!delta) return;
+            fullAnswer += delta;
+            if (!bodyEl) {
+              card.innerHTML = '<div class="g-aim-badge">✨ AI モード</div><div class="g-aim-body"></div>';
+              bodyEl = card.querySelector(".g-aim-body");
+            }
+            if (bodyEl) {
+              bodyEl.innerHTML = renderMarkdownSafe(fullAnswer);
+            }
+          }
+
+          function showErr(msg) {
+            hasError = true;
+            card.innerHTML = '<div class="g-aim-badge">✨ AI モード</div>' +
+              '<div class="g-aim-error">' + escapeHtmlClient(msg || "応答を取得できませんでした。") + '</div>';
+          }
+
+          fetch("/api/ai-mode", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ messages: conversation, hl: hl })
+          })
+            .then(function(r) {
+              var ct = (r.headers.get("content-type") || "").toLowerCase();
+              if (!r.ok || ct.indexOf("application/json") !== -1) {
+                return r.json().then(function(d) {
+                  if (!r.ok || d.error) {
+                    showErr(d.error || "応答を取得できませんでした。");
+                    conversation.pop();
+                    return;
+                  }
+                  appendText(d.answer || "");
+                  conversation.push({ role: "model", text: fullAnswer });
+                  updateSources(d.sources || []);
+                  gotSources = true;
+                });
+              }
+              if (!r.body || !r.body.getReader) {
+                return r.text().then(function(txt) {
+                  appendText(txt);
+                  conversation.push({ role: "model", text: fullAnswer });
+                  updateSources([]);
+                });
+              }
+              var reader = r.body.getReader();
+              var decoder = new TextDecoder("utf-8");
+              var buffer = "";
+              function processLines(chunkStr) {
+                buffer += chunkStr;
+                var parts = buffer.split(/\\r?\\n/);
+                buffer = parts.pop() || "";
+                for (var i = 0; i < parts.length; i++) {
+                  var line = parts[i].trim();
+                  if (line.indexOf("data:") !== 0) continue;
+                  var payload = line.slice(5).trim();
+                  if (!payload || payload === "[DONE]") continue;
+                  try {
+                    var ev = JSON.parse(payload);
+                    if (ev.type === "chunk" && ev.text) {
+                      appendText(ev.text);
+                    } else if (ev.type === "sources") {
+                      gotSources = true;
+                      updateSources(ev.sources || []);
+                    } else if (ev.type === "error") {
+                      showErr(ev.error);
+                    }
+                  } catch (e) {}
+                }
+              }
+              function pump() {
+                return reader.read().then(function(res) {
+                  if (res.done) {
+                    if (buffer.trim()) processLines("\\n");
+                    if (!hasError) {
+                      if (fullAnswer) {
+                        conversation.push({ role: "model", text: fullAnswer });
+                      } else {
+                        showErr("応答を取得できませんでした。");
+                        conversation.pop();
+                      }
+                      if (!gotSources) updateSources([]);
+                    } else {
+                      conversation.pop();
+                    }
+                    return;
+                  }
+                  processLines(decoder.decode(res.value, { stream: true }));
+                  return pump();
+                });
+              }
+              return pump();
+            })
+            .catch(function() {
+              showErr("通信エラーが発生しました。");
+              conversation.pop();
+            })
+            .finally(function() {
+              if (followupBtn) followupBtn.disabled = false;
+            });
+        }
+
+        if (initialQuery) {
+          askAi(initialQuery);
+        }
+
+        if (followupForm && followupInput) {
+          followupForm.addEventListener("submit", function(ev) {
+            ev.preventDefault();
+            var nextQ = followupInput.value.trim();
+            if (!nextQ) return;
+            followupInput.value = "";
+            askAi(nextQ);
+          });
+        }
       }
     })();
   </script>
@@ -1650,7 +2254,7 @@ app.get("/api/proxy", async (req, res) => {
           }, true);
           window.addEventListener("submit", function(e) {
             var form = e.target;
-            if (!form || form.tagName !== "FORM") return;
+            if (!form || form.tagName !== "FORM" || form.hasAttribute("data-no-intercept")) return;
             var action = form.getAttribute("action") || ${JSON.stringify(parsedTarget.origin + "/search")};
             try {
               var u = new URL(action, ${JSON.stringify(parsedTarget.origin)});
