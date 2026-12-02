@@ -1,0 +1,1982 @@
+import express from "express";
+import http from "http";
+import path from "path";
+import { createServer as createViteServer } from "vite";
+import dotenv from "dotenv";
+
+dotenv.config();
+
+const app = express();
+const PORT = 3000;
+
+app.use(express.json());
+
+// CORSを有効化
+app.use((req, res, next) => {
+  res.header("Access-Control-Allow-Origin", "*");
+  res.header("Access-Control-Allow-Headers", "Origin, X-Requested-With, Content-Type, Accept");
+  res.header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  next();
+});
+
+const MODERN_CHROME_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+function escapeHtml(str: string): string {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function decodeHtmlEntities(str: string): string {
+  return String(str || "")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&middot;/g, "·")
+    .replace(/&nbsp;/g, " ");
+}
+
+function sanitizeAllowedSnippetHtml(str: string): string {
+  // <b> / <strong> / <em> のみ許可し、他はエスケープ
+  const placeholders: string[] = [];
+  const marked = String(str || "").replace(/<\/?(?:b|strong|em)>/gi, (tag) => {
+    const idx = placeholders.length;
+    placeholders.push(tag.toLowerCase());
+    return `%%TAG_${idx}%%`;
+  });
+  const escaped = escapeHtml(decodeHtmlEntities(marked));
+  return escaped.replace(/%%TAG_(\d+)%%/g, (_, idx) => placeholders[Number(idx)] || "");
+}
+
+// ============================================================================
+// YouTube 検索 & 動画情報取得ヘルパー
+// ============================================================================
+interface YoutubeVideoItem {
+  id: string;
+  title: string;
+  author: string;
+  duration: string;
+  views: string;
+  published: string;
+  thumbnail: string;
+}
+
+function extractJsonAfterMarker(html: string, markerRegex: RegExp): any | null {
+  const match = html.match(markerRegex);
+  if (!match || match.index === undefined) return null;
+  const startIdx = match.index + match[0].length - 1; // '{' の位置
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = startIdx; i < html.length; i++) {
+    const ch = html[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      depth++;
+    } else if (ch === "}") {
+      depth--;
+      if (depth === 0) {
+        try {
+          return JSON.parse(html.slice(startIdx, i + 1));
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+async function searchYoutubeVideos(query: string, hl = "ja"): Promise<YoutubeVideoItem[]> {
+  const gl = hl === "en" ? "US" : "JP";
+  const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}&hl=${hl}&gl=${gl}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 9000);
+  try {
+    const resp = await fetch(searchUrl, {
+      signal: controller.signal,
+      headers: {
+        "User-Agent": MODERN_CHROME_UA,
+        "Accept-Language": `${hl},en-US;q=0.8,en;q=0.6`,
+      },
+    });
+    const html = await resp.text();
+    const data = extractJsonAfterMarker(html, /var ytInitialData\s*=\s*\{/);
+    if (!data) return [];
+
+    const videos: YoutubeVideoItem[] = [];
+    const seen = new Set<string>();
+
+    const walk = (node: any) => {
+      if (!node || typeof node !== "object") return;
+      if (node.videoRenderer && node.videoRenderer.videoId) {
+        const vr = node.videoRenderer;
+        if (!seen.has(vr.videoId)) {
+          seen.add(vr.videoId);
+          videos.push({
+            id: vr.videoId,
+            title: vr.title?.runs?.map((r: any) => r.text).join("") || vr.title?.simpleText || "",
+            author:
+              vr.ownerText?.runs?.map((r: any) => r.text).join("") ||
+              vr.longBylineText?.runs?.map((r: any) => r.text).join("") ||
+              "YouTube",
+            duration: vr.lengthText?.simpleText || "LIVE",
+            views: vr.shortViewCountText?.simpleText || "",
+            published: vr.publishedTimeText?.simpleText || "",
+            thumbnail: `https://i.ytimg.com/vi/${vr.videoId}/mqdefault.jpg`,
+          });
+        }
+      }
+      if (
+        node.lockupViewModel &&
+        node.lockupViewModel.contentId &&
+        node.lockupViewModel.contentType === "LOCKUP_CONTENT_TYPE_VIDEO"
+      ) {
+        const l = node.lockupViewModel;
+        const vid = l.contentId;
+        if (/^[a-zA-Z0-9_-]{11}$/.test(vid) && !seen.has(vid)) {
+          seen.add(vid);
+          const rows = l.metadata?.lockupMetadataViewModel?.metadata?.contentMetadataViewModel?.metadataRows || [];
+          const author = rows[0]?.metadataParts?.[0]?.text?.content || "YouTube";
+          const views = rows[1]?.metadataParts?.[0]?.text?.content || "";
+          const published = rows[1]?.metadataParts?.[1]?.text?.content || "";
+          const badgeText =
+            l.contentImage?.thumbnailViewModel?.overlays?.[0]?.thumbnailOverlayBadgeViewModel?.thumbnailBadges?.[0]
+              ?.thumbnailBadgeViewModel?.text || "";
+          videos.push({
+            id: vid,
+            title: l.metadata?.lockupMetadataViewModel?.title?.content || "",
+            author,
+            duration: badgeText || "動画",
+            views,
+            published,
+            thumbnail: `https://i.ytimg.com/vi/${vid}/mqdefault.jpg`,
+          });
+        }
+      }
+      if (Array.isArray(node)) {
+        for (const item of node) walk(item);
+      } else {
+        for (const val of Object.values(node)) walk(val);
+      }
+    };
+
+    walk(data);
+    return videos.slice(0, 24);
+  } catch (err) {
+    console.error("YouTube search error:", err);
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+app.get("/api/youtube/search", async (req, res) => {
+  const q = ((req.query.q as string) || "").trim();
+  const category = ((req.query.category as string) || "all").trim();
+  const hl = ((req.query.hl as string) || "ja").trim();
+
+  const categoryQueries: Record<string, string> = {
+    all: "人気 動画 日本",
+    music: "音楽 MV",
+    gaming: "ゲーム実況 人気",
+    news: "最新 ニュース 日本",
+    tech: "テクノロジー ガジェット レビュー",
+    relax: "作業用BGM lofi",
+  };
+
+  const effectiveQuery = q || categoryQueries[category] || categoryQueries.all;
+  const videos = await searchYoutubeVideos(effectiveQuery, hl);
+  res.json({ query: q, category, videos });
+});
+
+app.get("/api/youtube/video", async (req, res) => {
+  const id = ((req.query.id as string) || "").trim();
+  if (!/^[a-zA-Z0-9_-]{11}$/.test(id)) {
+    return res.status(400).json({ error: "Invalid video ID" });
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 9000);
+  try {
+    const resp = await fetch(`https://www.youtube.com/watch?v=${id}&hl=ja&gl=JP`, {
+      signal: controller.signal,
+      headers: {
+        "User-Agent": MODERN_CHROME_UA,
+        "Accept-Language": "ja,en-US;q=0.8,en;q=0.6",
+      },
+    });
+    const html = await resp.text();
+    const playerResp = extractJsonAfterMarker(html, /var ytInitialPlayerResponse\s*=\s*\{/);
+    const initialData = extractJsonAfterMarker(html, /var ytInitialData\s*=\s*\{/);
+
+    const details = playerResp?.videoDetails || {};
+    const playability = playerResp?.playabilityStatus || {};
+
+    const relatedVideos: YoutubeVideoItem[] = [];
+    const seen = new Set<string>([id]);
+
+    if (initialData) {
+      const walk = (node: any) => {
+        if (!node || typeof node !== "object") return;
+        if (node.compactVideoRenderer && node.compactVideoRenderer.videoId) {
+          const c = node.compactVideoRenderer;
+          if (!seen.has(c.videoId)) {
+            seen.add(c.videoId);
+            relatedVideos.push({
+              id: c.videoId,
+              title: c.title?.simpleText || c.title?.runs?.map((r: any) => r.text).join("") || "",
+              author: c.longBylineText?.runs?.[0]?.text || c.shortBylineText?.runs?.[0]?.text || "YouTube",
+              duration: c.lengthText?.simpleText || "LIVE",
+              views: c.shortViewCountText?.simpleText || "",
+              published: c.publishedTimeText?.simpleText || "",
+              thumbnail: `https://i.ytimg.com/vi/${c.videoId}/mqdefault.jpg`,
+            });
+          }
+        }
+        if (
+          node.lockupViewModel &&
+          node.lockupViewModel.contentId &&
+          node.lockupViewModel.contentType === "LOCKUP_CONTENT_TYPE_VIDEO"
+        ) {
+          const l = node.lockupViewModel;
+          const vid = l.contentId;
+          if (/^[a-zA-Z0-9_-]{11}$/.test(vid) && !seen.has(vid)) {
+            seen.add(vid);
+            const rows = l.metadata?.lockupMetadataViewModel?.metadata?.contentMetadataViewModel?.metadataRows || [];
+            const author = rows[0]?.metadataParts?.[0]?.text?.content || "YouTube";
+            const views = rows[1]?.metadataParts?.[0]?.text?.content || "";
+            const published = rows[1]?.metadataParts?.[1]?.text?.content || "";
+            const badgeText =
+              l.contentImage?.thumbnailViewModel?.overlays?.[0]?.thumbnailOverlayBadgeViewModel?.thumbnailBadges?.[0]
+                ?.thumbnailBadgeViewModel?.text || "";
+            relatedVideos.push({
+              id: vid,
+              title: l.metadata?.lockupMetadataViewModel?.title?.content || "",
+              author,
+              duration: badgeText || "動画",
+              views,
+              published,
+              thumbnail: `https://i.ytimg.com/vi/${vid}/mqdefault.jpg`,
+            });
+          }
+        }
+        if (Array.isArray(node)) {
+          for (const item of node) walk(item);
+        } else {
+          for (const val of Object.values(node)) walk(val);
+        }
+      };
+      walk(initialData);
+    }
+
+    res.json({
+      id,
+      title: details.title || "",
+      author: details.author || "",
+      views: details.viewCount || "",
+      isLive: Boolean(details.isLiveContent),
+      description: details.shortDescription || "",
+      playabilityStatus: playability.status || "OK",
+      reason: playability.reason || "",
+      relatedVideos: relatedVideos.slice(0, 16),
+    });
+  } catch (err) {
+    console.error("YouTube video info error:", err);
+    res.status(500).json({ error: "Failed to load video info" });
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
+// ============================================================================
+// Google Autocomplete (リアルタイム検索候補)
+// ============================================================================
+app.get("/api/google-suggest", async (req, res) => {
+  const q = ((req.query.q as string) || "").trim();
+  const hl = ((req.query.hl as string) || "ja").trim();
+  if (!q) return res.json([]);
+  try {
+    const resp = await fetch(
+      `https://suggestqueries.google.com/complete/search?client=firefox&hl=${encodeURIComponent(hl)}&q=${encodeURIComponent(q)}`,
+      { headers: { "User-Agent": MODERN_CHROME_UA } }
+    );
+    const data = await resp.json();
+    res.json(Array.isArray(data?.[1]) ? data[1].slice(0, 8) : []);
+  } catch {
+    res.json([]);
+  }
+});
+
+// ============================================================================
+// Modern 2026 Google Search Renderer (Yahoo! JAPAN/Bing/YouTube/News/Wiki統合)
+// ============================================================================
+interface WebResultItem {
+  titleHtml: string;
+  url: string;
+  displayUrl: string;
+  siteName: string;
+  favicon: string;
+  snippetHtml: string;
+  sitelinks?: { title: string; url: string }[];
+}
+
+interface ImageResultItem {
+  murl: string;
+  turl: string;
+  purl: string;
+  title: string;
+  domain: string;
+}
+
+interface NewsResultItem {
+  title: string;
+  url: string;
+  source: string;
+  pubDate: string;
+}
+
+function getDomainName(urlStr: string): string {
+  try {
+    return new URL(urlStr).hostname.replace(/^www\./, "");
+  } catch {
+    return urlStr;
+  }
+}
+
+function stripTags(htmlStr: string): string {
+  return decodeHtmlEntities(String(htmlStr || "").replace(/<[^>]+>/g, " "))
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function shouldFilterChineseSites(query: string, hl: string): boolean {
+  if (hl === "en") return false;
+  if (/site:[^\s]*\.(cn|tw|hk|mo)\b/i.test(query)) return false;
+  return true;
+}
+
+function isChineseOrTaiwaneseText(text: string): boolean {
+  const clean = stripTags(text);
+  if (!clean) return false;
+  const hasHanzi = /[\u4E00-\u9FFF]/.test(clean);
+  if (!hasHanzi) return false;
+  const kanaMatches = clean.match(/[\u3040-\u309F\u30A0-\u30FF]/g);
+  const kanaCount = kanaMatches ? kanaMatches.length : 0;
+  // 漢字を含むのにひらがな・カタカナが1文字もなければ中国語ページ
+  if (kanaCount === 0) return true;
+  // 中国語特有の頻出文字・簡体字が含まれ、かつ日本語かなが極端に少ない場合も除外
+  const chineseSpecific = /[的了嗎們這為說個與將網頁免費線上什麼台灣中國简体繁體註冊登錄]/g;
+  const cnMatches = clean.match(chineseSpecific);
+  if (cnMatches && cnMatches.length >= 2 && kanaCount <= 2) return true;
+  return false;
+}
+
+function isChineseOrTaiwaneseResult(urlStr: string, titleHtml: string, snippetHtml: string): boolean {
+  try {
+    const u = new URL(urlStr);
+    const host = u.hostname.toLowerCase();
+    if (/\.(cn|tw|hk|mo)$/i.test(host)) return true;
+    if (/^(zh|zh-tw|zh-cn|zh-yue|zh-hant|zh-hans)\./i.test(host)) return true;
+    if (
+      /(^|\.)(baidu\.com|zhihu\.com|weibo\.com|sina\.com(\.cn)?|sohu\.com|163\.com|qq\.com|douban\.com|csdn\.net|cnblogs\.com|jianshu\.com|pixnet\.net|udn\.com|ettoday\.net|ltn\.com\.tw|chinatimes\.com|gamer\.com\.tw|mobile01\.com|dcard\.tw|sigure\.tw|cloud\.edu\.tw|moedict\.tw|bilibili\.com|iqiyi\.com|youku\.com|xiaohongshu\.com)$/i.test(
+        host
+      )
+    ) {
+      return true;
+    }
+    const pathAndQuery = (u.pathname + u.search).toLowerCase();
+    if (/\/zh-(cn|tw|hk|hans|hant)(\/|$)/i.test(pathAndQuery) || /[?&](hl|lang|locale)=zh/i.test(pathAndQuery)) {
+      return true;
+    }
+  } catch {
+    // ignore URL parse error
+  }
+
+  return isChineseOrTaiwaneseText(`${titleHtml} ${snippetHtml}`);
+}
+
+async function fetchYahooWebPage(
+  query: string,
+  b: number,
+  hl: string
+): Promise<{ results: WebResultItem[]; related: string[]; elapsed: string }> {
+  const localeParams = hl === "en" ? "" : "&fl=1";
+  const resp = await fetch(
+    `https://search.yahoo.co.jp/search?p=${encodeURIComponent(query)}&ei=UTF-8${localeParams}&b=${b}`,
+    {
+      headers: {
+        "User-Agent": MODERN_CHROME_UA,
+        "Accept-Language": hl === "en" ? "en-US,en;q=0.9" : "ja-JP,ja;q=0.9,en;q=0.3",
+      },
+    }
+  );
+  const html = await resp.text();
+  const nextMatch = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
+  if (!nextMatch) return { results: [], related: [], elapsed: "0.24" };
+
+  try {
+    const json = JSON.parse(nextMatch[1]);
+    const pd = json?.props?.pageProps?.initialProps?.pageData || {};
+    const algos = Array.isArray(pd.algos) ? pd.algos : [];
+    const filterCn = shouldFilterChineseSites(query, hl);
+
+    const results: WebResultItem[] = algos
+      .filter((a: any) => a && a.url && a.title)
+      .filter((a: any) => !filterCn || !isChineseOrTaiwaneseResult(a.url, a.title, a.description || ""))
+      .map((a: any) => {
+        const sitelinks: { title: string; url: string }[] = [];
+        if (Array.isArray(a.megaSiteSubLinks)) {
+          for (const sl of a.megaSiteSubLinks.slice(0, 4)) {
+            if (sl?.title && sl?.url) {
+              sitelinks.push({ title: decodeHtmlEntities(sl.title), url: sl.url });
+            }
+          }
+        }
+        const rawBreadcrumbs = Array.isArray(a.visibleUrlLineBreadcrumbs)
+          ? a.visibleUrlLineBreadcrumbs.map((x: any) => decodeHtmlEntities(String(x))).join(" › ")
+          : a.citeString || getDomainName(a.url);
+        return {
+          titleHtml: sanitizeAllowedSnippetHtml(a.title),
+          url: a.url,
+          displayUrl: rawBreadcrumbs || getDomainName(a.url),
+          siteName: decodeHtmlEntities(a.siteName || getDomainName(a.url)),
+          favicon:
+            a.faviconImageData ||
+            `https://www.google.com/s2/favicons?sz=32&domain=${encodeURIComponent(getDomainName(a.url))}`,
+          snippetHtml: sanitizeAllowedSnippetHtml(a.description || ""),
+          sitelinks,
+        };
+      });
+
+    const related: string[] = [];
+    const rs = pd.unit?.northOrSouth?.rs;
+    if (Array.isArray(rs)) {
+      for (const r of rs.slice(0, 8)) {
+        if (r?.text && (!filterCn || !isChineseOrTaiwaneseText(r.text))) {
+          related.push(r.text);
+        }
+      }
+    }
+
+    return { results, related, elapsed: pd.pager?.olat || "0.28" };
+  } catch {
+    return { results: [], related: [], elapsed: "0.31" };
+  }
+}
+
+const yahooSearchCache = new Map<
+  string,
+  { expires: number; data: { results: WebResultItem[]; related: string[]; elapsed: string } }
+>();
+
+async function fetchYahooWebResults(
+  query: string,
+  start: number,
+  hl: string
+): Promise<{ results: WebResultItem[]; related: string[]; elapsed: string }> {
+  const b = Math.max(1, start + 1);
+  const cacheKey = `${hl}:${b}:${query}`;
+  const cached = yahooSearchCache.get(cacheKey);
+  if (cached && cached.expires > Date.now()) {
+    return cached.data;
+  }
+
+  const data = await fetchYahooWebPage(query, b, hl);
+  if (data.results.length > 0) {
+    if (yahooSearchCache.size >= 200) {
+      const oldestKey = yahooSearchCache.keys().next().value;
+      if (oldestKey) yahooSearchCache.delete(oldestKey);
+    }
+    yahooSearchCache.set(cacheKey, { expires: Date.now() + 5 * 60 * 1000, data });
+  }
+  return data;
+}
+
+async function fetchBingWebFallback(query: string, start: number, hl: string): Promise<WebResultItem[]> {
+  try {
+    const first = Math.max(1, start + 1);
+    const mkt = hl === "en" ? "en-US" : "ja-JP";
+    const localeQ = hl === "en" ? "&setlang=en&cc=US" : "&setlang=ja&cc=JP";
+    const resp = await fetch(
+      `https://www.bing.com/search?q=${encodeURIComponent(query)}&first=${first}&mkt=${mkt}${localeQ}`,
+      {
+        headers: {
+          "User-Agent": MODERN_CHROME_UA,
+          "Accept-Language": hl === "en" ? "en-US,en;q=0.9" : "ja-JP,ja;q=0.9",
+          Cookie: hl === "en" ? "SRCHHPGUSR=SRCHLANG=en&CC=US" : "SRCHHPGUSR=SRCHLANG=ja&CC=JP",
+        },
+      }
+    );
+    const html = await resp.text();
+    const filterCn = shouldFilterChineseSites(query, hl);
+    const results: WebResultItem[] = [];
+    const blocks = html.split(/<li class="b_algo"/i).slice(1, 14);
+    for (const block of blocks) {
+      const linkMatch = block.match(/<h2[^>]*>[\s\S]*?<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i);
+      if (!linkMatch) continue;
+      let href = decodeHtmlEntities(linkMatch[1]);
+      if (href.includes("/ck/a") && href.includes("u=a1")) {
+        try {
+          const uParam = new URL(href, "https://www.bing.com").searchParams.get("u");
+          if (uParam && uParam.startsWith("a1")) {
+            let b64 = uParam.slice(2).replace(/-/g, "+").replace(/_/g, "/");
+            while (b64.length % 4) b64 += "=";
+            const decoded = Buffer.from(b64, "base64").toString("utf8");
+            if (/^https?:\/\//i.test(decoded)) href = decoded;
+          }
+        } catch {}
+      }
+      if (!/^https?:\/\//i.test(href)) continue;
+      const rawTitle = linkMatch[2].replace(/<[^>]+>/g, "");
+      const capMatch = block.match(/<div class="b_caption"[^>]*>([\s\S]*?)<\/li>/i);
+      const pMatch = (capMatch ? capMatch[1] : block).match(/<p[^>]*>([\s\S]*?)<\/p>/i);
+      const snippet = pMatch ? pMatch[1].replace(/<(?!\/?(?:b|strong|em)\b)[^>]+>/gi, "") : "";
+      if (filterCn && isChineseOrTaiwaneseResult(href, rawTitle, snippet)) continue;
+      const domain = getDomainName(href);
+      results.push({
+        titleHtml: escapeHtml(decodeHtmlEntities(rawTitle)),
+        url: href,
+        displayUrl: href.replace(/^https?:\/\//, "").slice(0, 70),
+        siteName: domain,
+        favicon: `https://www.google.com/s2/favicons?sz=32&domain=${encodeURIComponent(domain)}`,
+        snippetHtml: sanitizeAllowedSnippetHtml(snippet),
+      });
+    }
+    return results;
+  } catch {
+    return [];
+  }
+}
+
+async function fetchBingImages(query: string, start: number, hl: string): Promise<ImageResultItem[]> {
+  try {
+    const first = Math.max(1, start + 1);
+    const mkt = hl === "en" ? "en-US" : "ja-JP";
+    const localeQ = hl === "en" ? "&setlang=en&cc=US" : "&setlang=ja&cc=JP";
+    const resp = await fetch(
+      `https://www.bing.com/images/async?q=${encodeURIComponent(query)}&first=${first}&count=40&mkt=${mkt}${localeQ}`,
+      {
+        headers: {
+          "User-Agent": MODERN_CHROME_UA,
+          "Accept-Language": hl === "en" ? "en-US,en;q=0.9" : "ja-JP,ja;q=0.9",
+          Cookie: hl === "en" ? "SRCHHPGUSR=SRCHLANG=en&CC=US" : "SRCHHPGUSR=SRCHLANG=ja&CC=JP",
+        },
+      }
+    );
+    const html = await resp.text();
+    const filterCn = shouldFilterChineseSites(query, hl);
+    const items: ImageResultItem[] = [];
+    const seen = new Set<string>();
+    const matches = html.matchAll(/m="([^"]*murl[^"]*)"/g);
+    for (const m of matches) {
+      try {
+        const json = JSON.parse(decodeHtmlEntities(m[1]));
+        if (json.murl && json.purl && !seen.has(json.murl)) {
+          const title = json.t || query;
+          if (filterCn && isChineseOrTaiwaneseResult(json.purl, title, "")) continue;
+          seen.add(json.murl);
+          items.push({
+            murl: json.murl,
+            turl: json.turl || json.murl,
+            purl: json.purl,
+            title,
+            domain: getDomainName(json.purl),
+          });
+        }
+      } catch {}
+    }
+    return items.slice(0, 36);
+  } catch {
+    return [];
+  }
+}
+
+async function fetchGoogleNewsRss(query: string, hl: string): Promise<NewsResultItem[]> {
+  try {
+    const gl = hl === "en" ? "US" : "JP";
+    const ceid = hl === "en" ? "US:en" : "JP:ja";
+    const resp = await fetch(
+      `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=${hl}&gl=${gl}&ceid=${ceid}`,
+      { headers: { "User-Agent": MODERN_CHROME_UA } }
+    );
+    const xml = await resp.text();
+    const items: NewsResultItem[] = [];
+    const itemMatches = xml.matchAll(/<item>([\s\S]*?)<\/item>/g);
+    for (const m of itemMatches) {
+      const block = m[1];
+      const title = decodeHtmlEntities((block.match(/<title>([\s\S]*?)<\/title>/) || [])[1] || "");
+      const link = decodeHtmlEntities((block.match(/<link>([\s\S]*?)<\/link>/) || [])[1] || "");
+      const pubDate = decodeHtmlEntities((block.match(/<pubDate>([\s\S]*?)<\/pubDate>/) || [])[1] || "");
+      const source = decodeHtmlEntities((block.match(/<source[^>]*>([\s\S]*?)<\/source>/) || [])[1] || "Google News");
+      if (title && link) {
+        items.push({ title, url: link, source, pubDate });
+      }
+      if (items.length >= 20) break;
+    }
+    return items;
+  } catch {
+    return [];
+  }
+}
+
+async function fetchWikipediaSummary(query: string, hl: string): Promise<{
+  title: string;
+  description: string;
+  extract: string;
+  thumbnail?: string;
+  url: string;
+} | null> {
+  try {
+    const lang = hl === "en" ? "en" : "ja";
+    const cleanQ = query.trim().split(/\s+/).slice(0, 3).join(" ");
+    const resp = await fetch(
+      `https://${lang}.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(cleanQ)}`,
+      { headers: { "User-Agent": "FoxTabBrowser/1.0" } }
+    );
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    if (!data?.extract || data.type === "disambiguation") return null;
+    return {
+      title: data.title,
+      description: data.description || "",
+      extract: data.extract,
+      thumbnail: data.thumbnail?.source,
+      url: data.content_urls?.desktop?.page || `https://${lang}.wikipedia.org/wiki/${encodeURIComponent(data.title)}`,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function fetchDuckDuckGoFallback(query: string, hl: string): Promise<WebResultItem[]> {
+  try {
+    const kl = hl === "en" ? "us-en" : "jp-jp";
+    const resp = await fetch(
+      `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}&kl=${kl}`,
+      {
+        headers: {
+          "User-Agent": MODERN_CHROME_UA,
+          "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          "Accept-Language": hl === "en" ? "en-US,en;q=0.9" : "ja-JP,ja;q=0.9",
+        },
+      }
+    );
+    if (resp.status !== 200) return [];
+    const html = await resp.text();
+    const filterCn = shouldFilterChineseSites(query, hl);
+    const results: WebResultItem[] = [];
+    const blocks = html.split(/class="result results_links/i).slice(1, 14);
+    for (const block of blocks) {
+      if (block.includes("result--ad")) continue;
+      const aMatch = block.match(/class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i);
+      if (!aMatch) continue;
+      let href = decodeHtmlEntities(aMatch[1]);
+      if (href.startsWith("//")) href = "https:" + href;
+      try {
+        const u = new URL(href);
+        const uddg = u.searchParams.get("uddg");
+        if (uddg && /^https?:\/\//i.test(uddg)) href = uddg;
+      } catch {}
+      if (!/^https?:\/\//i.test(href) || href.includes("duckduckgo.com/y.js")) continue;
+      const rawTitle = aMatch[2].replace(/<[^>]+>/g, "");
+      const snipMatch = block.match(/class="result__snippet"[^>]*>([\s\S]*?)<\/a>/i);
+      const snippet = snipMatch ? snipMatch[1].replace(/<(?!\/?(?:b|strong|em)\b)[^>]+>/gi, "") : "";
+      if (filterCn && isChineseOrTaiwaneseResult(href, rawTitle, snippet)) continue;
+      const domain = getDomainName(href);
+      results.push({
+        titleHtml: escapeHtml(decodeHtmlEntities(rawTitle)),
+        url: href,
+        displayUrl: href.replace(/^https?:\/\//, "").slice(0, 70),
+        siteName: domain,
+        favicon: `https://www.google.com/s2/favicons?sz=32&domain=${encodeURIComponent(domain)}`,
+        snippetHtml: sanitizeAllowedSnippetHtml(snippet),
+      });
+    }
+    return results;
+  } catch {
+    return [];
+  }
+}
+
+async function fetchWikipediaSearchFallback(query: string, hl: string): Promise<WebResultItem[]> {
+  try {
+    const lang = hl === "en" ? "en" : "ja";
+    const resp = await fetch(
+      `https://${lang}.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&srlimit=6&format=json`,
+      { headers: { "User-Agent": "FoxTabBrowser/1.0" } }
+    );
+    if (!resp.ok) return [];
+    const data = await resp.json();
+    const list = data?.query?.search || [];
+    return list.map((item: any) => {
+      const pageUrl = `https://${lang}.wikipedia.org/wiki/${encodeURIComponent(String(item.title || "").replace(/ /g, "_"))}`;
+      return {
+        titleHtml: escapeHtml(`${item.title} - Wikipedia`),
+        url: pageUrl,
+        displayUrl: `${lang}.wikipedia.org › wiki › ${item.title}`,
+        siteName: "Wikipedia",
+        favicon: `https://www.google.com/s2/favicons?sz=32&domain=${lang}.wikipedia.org`,
+        snippetHtml: sanitizeAllowedSnippetHtml(item.snippet || ""),
+      };
+    });
+  } catch {
+    return [];
+  }
+}
+
+async function renderModernGoogleSearchHtml(targetUrl: URL): Promise<string> {
+  const q = (targetUrl.searchParams.get("q") || "").trim();
+  const hl = targetUrl.searchParams.get("hl") || "ja";
+  const start = Math.max(0, parseInt(targetUrl.searchParams.get("start") || "0", 10) || 0);
+  const rawTbm = targetUrl.searchParams.get("tbm") || "";
+  const rawUdm = targetUrl.searchParams.get("udm") || "";
+  const mode =
+    rawTbm === "isch" || rawUdm === "2"
+      ? "isch"
+      : rawTbm === "vid" || rawUdm === "7"
+      ? "vid"
+      : rawTbm === "nws" || rawUdm === "12"
+      ? "nws"
+      : "all";
+
+  const origin = targetUrl.origin;
+
+  let webResults: WebResultItem[] = [];
+  let related: string[] = [];
+  let elapsed = "0.26";
+  let wiki: Awaited<ReturnType<typeof fetchWikipediaSummary>> = null;
+  let imageResults: ImageResultItem[] = [];
+  let videoResults: YoutubeVideoItem[] = [];
+  let newsResults: NewsResultItem[] = [];
+
+  if (mode === "isch") {
+    imageResults = await fetchBingImages(q, start, hl);
+  } else if (mode === "vid") {
+    videoResults = await searchYoutubeVideos(q, hl);
+  } else if (mode === "nws") {
+    newsResults = await fetchGoogleNewsRss(q, hl);
+  } else {
+    const [yahooData, wikiData] = await Promise.all([
+      fetchYahooWebResults(q, start, hl),
+      start === 0 ? fetchWikipediaSummary(q, hl) : Promise.resolve(null),
+    ]);
+    webResults = [...yahooData.results];
+    related = yahooData.related;
+    elapsed = yahooData.elapsed;
+    wiki = wikiData;
+
+    if (webResults.length < 3) {
+      const [bingFallback, ddgFallback] = await Promise.all([
+        fetchBingWebFallback(q, start, hl),
+        fetchDuckDuckGoFallback(q, hl),
+      ]);
+      const existing = new Set(webResults.map((r) => r.url));
+      for (const item of [...bingFallback, ...ddgFallback]) {
+        if (!existing.has(item.url)) {
+          webResults.push(item);
+          existing.add(item.url);
+        }
+      }
+      if (webResults.length === 0) {
+        webResults = await fetchWikipediaSearchFallback(q, hl);
+      }
+    }
+  }
+
+  const makeTabUrl = (tabMode: string) => {
+    const u = new URL(`${origin}/search`);
+    u.searchParams.set("q", q);
+    u.searchParams.set("hl", hl);
+    if (tabMode !== "all") u.searchParams.set("tbm", tabMode);
+    return u.toString();
+  };
+
+  const makePageUrl = (pageIdx: number) => {
+    const u = new URL(`${origin}/search`);
+    u.searchParams.set("q", q);
+    u.searchParams.set("hl", hl);
+    if (mode !== "all") u.searchParams.set("tbm", mode);
+    if (pageIdx > 0) u.searchParams.set("start", String(pageIdx * 10));
+    return u.toString();
+  };
+
+  const currentPage = Math.floor(start / 10);
+
+  const googleWordmarkSvg = `<svg height="30" viewBox="0 0 92 30" width="92" xmlns="http://www.w3.org/2000/svg" aria-label="Google">
+    <path d="M11.7 13.7v3.4h8.1c-.2 1.9-.9 3.3-1.8 4.2-1.2 1.2-3 2.5-6.3 2.5-5.1 0-9.1-4.1-9.1-9.2s4-9.2 9.1-9.2c2.7 0 4.7 1.1 6.2 2.4l2.4-2.4C18.2 3.4 15.4 2 11.7 2 5.2 2 0 7.2 0 13.8s5.2 11.8 11.7 11.8c3.4 0 6-1.1 8-3.2 2.1-2.1 2.8-5 2.8-7.4 0-.7-.1-1.3-.2-1.9H11.7z" fill="#4285F4"/>
+    <path d="M31.6 9.8c-4.3 0-7.8 3.3-7.8 7.8s3.5 7.8 7.8 7.8 7.8-3.3 7.8-7.8-3.5-7.8-7.8-7.8zm0 12.5c-2.4 0-4.4-2-4.4-4.7s2-4.7 4.4-4.7 4.4 2 4.4 4.7-2 4.7-4.4 4.7z" fill="#EA4335"/>
+    <path d="M48.7 9.8c-4.3 0-7.8 3.3-7.8 7.8s3.5 7.8 7.8 7.8 7.8-3.3 7.8-7.8-3.5-7.8-7.8-7.8zm0 12.5c-2.4 0-4.4-2-4.4-4.7s2-4.7 4.4-4.7 4.4 2 4.4 4.7-2 4.7-4.4 4.7z" fill="#FBBC05"/>
+    <path d="M69.9 10.3h-3.2v1.3h-.1c-.8-.9-2.2-1.7-4-1.7-3.8 0-7.2 3.3-7.2 7.8s3.4 7.8 7.2 7.8c1.8 0 3.2-.8 4-1.7h.1v1.1c0 3-1.6 4.6-4.1 4.6-2.1 0-3.4-1.5-3.9-2.7l-3 1.2c.9 2.1 3.1 4.6 6.9 4.6 4 0 7.4-2.4 7.4-8.1V10.3h-.1zm-6.9 12c-2.4 0-4.3-2-4.3-4.6s1.9-4.7 4.3-4.7 4.1 2 4.1 4.7-1.8 4.6-4.1 4.6z" fill="#4285F4"/>
+    <path d="M75.8 2.8h-3.4v22.2h3.4V2.8z" fill="#34A853"/>
+    <path d="M84.6 22.3c-1.7 0-3-.8-3.8-2.3l10.4-4.3-.4-.9c-.6-1.7-2.6-4.9-6.6-4.9-4 0-7.3 3.1-7.3 7.8 0 4.4 3.3 7.8 7.7 7.8 3.6 0 5.6-2.2 6.5-3.4l-2.6-1.8c-.9 1.3-2 2-3.9 2zm-.3-9.5c1.4 0 2.6.7 3 1.7l-7.1 3c-.1-2.9 2.3-4.7 4.1-4.7z" fill="#EA4335"/>
+  </svg>`;
+
+  const webResultsHtml = webResults.length
+    ? webResults
+        .map(
+          (r) => `
+      <article class="g-result">
+        <div class="g-cite-row">
+          <span class="g-fav-wrap">
+            <img src="${escapeHtml(r.favicon)}" alt="" class="g-fav" onerror="this.style.display='none'" />
+          </span>
+          <div class="g-cite-text">
+            <div class="g-site-name">${escapeHtml(r.siteName)}</div>
+            <div class="g-url-line">${escapeHtml(r.displayUrl)}</div>
+          </div>
+        </div>
+        <h3 class="g-title-h3">
+          <a href="${escapeHtml(r.url)}" class="g-title-link">${r.titleHtml}</a>
+        </h3>
+        <div class="g-snippet">${r.snippetHtml}</div>
+        ${
+          r.sitelinks && r.sitelinks.length > 0
+            ? `<div class="g-sitelinks">${r.sitelinks
+                .map((s) => `<a href="${escapeHtml(s.url)}" class="g-sitelink">${escapeHtml(s.title)}</a>`)
+                .join("")}</div>`
+            : ""
+        }
+      </article>`
+        )
+        .join("")
+    : `<div class="g-empty">「<b>${escapeHtml(q)}</b>」に一致する検索結果が見つかりませんでした。別のキーワードをお試しください。</div>`;
+
+  const imagesHtml = imageResults.length
+    ? `<div class="g-img-grid">${imageResults
+        .map(
+          (img) => `
+        <a href="${escapeHtml(img.purl)}" class="g-img-card" title="${escapeHtml(img.title)}">
+          <div class="g-img-thumb-box">
+            <img src="${escapeHtml(img.turl)}" alt="${escapeHtml(img.title)}" loading="lazy" onerror="this.src='${escapeHtml(img.murl)}'" />
+          </div>
+          <div class="g-img-meta">
+            <div class="g-img-domain">${escapeHtml(img.domain)}</div>
+            <div class="g-img-title">${escapeHtml(img.title)}</div>
+          </div>
+        </a>`
+        )
+        .join("")}</div>`
+    : `<div class="g-empty">画像が見つかりませんでした。</div>`;
+
+  const videosHtml = videoResults.length
+    ? `<div class="g-vid-list">${videoResults
+        .map(
+          (v) => `
+        <a href="https://www.youtube.com/watch?v=${escapeHtml(v.id)}" class="g-vid-card">
+          <div class="g-vid-thumb">
+            <img src="${escapeHtml(v.thumbnail)}" alt="${escapeHtml(v.title)}" loading="lazy" />
+            <span class="g-vid-dur">${escapeHtml(v.duration)}</span>
+          </div>
+          <div class="g-vid-body">
+            <div class="g-vid-title">${escapeHtml(v.title)}</div>
+            <div class="g-vid-meta">YouTube · ${escapeHtml(v.author)}${v.views ? ` · ${escapeHtml(v.views)}` : ""}${v.published ? ` · ${escapeHtml(v.published)}` : ""}</div>
+          </div>
+        </a>`
+        )
+        .join("")}</div>`
+    : `<div class="g-empty">動画が見つかりませんでした。</div>`;
+
+  const newsHtml = newsResults.length
+    ? `<div class="g-news-list">${newsResults
+        .map(
+          (n) => `
+        <a href="${escapeHtml(n.url)}" class="g-news-card">
+          <div class="g-news-source">${escapeHtml(n.source)}</div>
+          <div class="g-news-title">${escapeHtml(n.title)}</div>
+          <div class="g-news-date">${escapeHtml(n.pubDate)}</div>
+        </a>`
+        )
+        .join("")}</div>`
+    : `<div class="g-empty">ニュースが見つかりませんでした。</div>`;
+
+  const relatedHtml =
+    mode === "all" && related.length > 0
+      ? `<section class="g-related">
+          <h2 class="g-related-heading">関連性の高い検索</h2>
+          <div class="g-related-grid">
+            ${related
+              .map(
+                (term) => `
+              <a href="${escapeHtml(`${origin}/search?q=${encodeURIComponent(term)}&hl=${encodeURIComponent(hl)}`)}" class="g-related-chip">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#5f6368" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                <span>${escapeHtml(term)}</span>
+              </a>`
+              )
+              .join("")}
+          </div>
+        </section>`
+      : "";
+
+  const knowledgePanelHtml =
+    mode === "all" && wiki
+      ? `<aside class="g-kp">
+          ${wiki.thumbnail ? `<img src="${escapeHtml(wiki.thumbnail)}" alt="${escapeHtml(wiki.title)}" class="g-kp-img" />` : ""}
+          <div class="g-kp-body">
+            <h2 class="g-kp-title">${escapeHtml(wiki.title)}</h2>
+            ${wiki.description ? `<div class="g-kp-sub">${escapeHtml(wiki.description)}</div>` : ""}
+            <p class="g-kp-extract">${escapeHtml(wiki.extract)}</p>
+            <a href="${escapeHtml(wiki.url)}" class="g-kp-link">Wikipedia で詳細を見る →</a>
+          </div>
+        </aside>`
+      : "";
+
+  const paginationHtml =
+    mode === "all" && webResults.length > 0
+      ? `<nav class="g-pager" aria-label="ページ送り">
+          ${
+            currentPage > 0
+              ? `<a href="${escapeHtml(makePageUrl(currentPage - 1))}" class="g-page-nav">‹ 前へ</a>`
+              : ""
+          }
+          <div class="g-pager-brand">
+            <span class="gb-blue">G</span>
+            ${Array.from({ length: 8 })
+              .map((_, i) => {
+                const active = i === currentPage;
+                return `<a href="${escapeHtml(makePageUrl(i))}" class="g-page-num ${active ? "active" : ""}">
+                  <span class="${active ? "gb-red" : "gb-yellow"}">o</span>
+                  <span class="g-page-digit">${i + 1}</span>
+                </a>`;
+              })
+              .join("")}
+            <span class="gb-blue">g</span><span class="gb-green">l</span><span class="gb-red">e</span>
+          </div>
+          <a href="${escapeHtml(makePageUrl(currentPage + 1))}" class="g-page-nav">次へ ›</a>
+        </nav>`
+      : "";
+
+  return `<!DOCTYPE html>
+<html lang="${escapeHtml(hl)}">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${escapeHtml(q)} - Google 検索</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Hiragino Sans", "Noto Sans JP", Arial, sans-serif;
+      background: #ffffff;
+      color: #202124;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { text-decoration: none; color: inherit; }
+    .g-header {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: #ffffff;
+      border-bottom: 1px solid #ebebeb;
+    }
+    .g-header-top {
+      max-width: 1220px;
+      margin: 0 auto;
+      padding: 20px 24px 12px;
+      display: flex;
+      align-items: center;
+      gap: 28px;
+      flex-wrap: wrap;
+    }
+    .g-logo-link {
+      display: flex;
+      align-items: center;
+      flex-shrink: 0;
+    }
+    .g-search-wrap {
+      position: relative;
+      flex: 1;
+      max-width: 690px;
+      min-width: 240px;
+    }
+    .g-search-form {
+      display: flex;
+      align-items: center;
+      height: 46px;
+      background: #ffffff;
+      border: 1px solid #dfe1e5;
+      border-radius: 24px;
+      padding: 0 14px 0 20px;
+      box-shadow: 0 1px 6px rgba(32, 33, 36, 0.08);
+      transition: box-shadow 0.15s, border-color 0.15s;
+    }
+    .g-search-form:hover, .g-search-form:focus-within {
+      box-shadow: 0 2px 8px rgba(32, 33, 36, 0.16);
+      border-color: rgba(223, 225, 229, 0);
+    }
+    .g-search-input {
+      flex: 1;
+      border: none;
+      outline: none;
+      font-size: 16px;
+      color: #202124;
+      background: transparent;
+      min-width: 0;
+    }
+    .g-clear-btn {
+      background: none;
+      border: none;
+      color: #70757a;
+      font-size: 20px;
+      cursor: pointer;
+      padding: 4px 10px;
+      line-height: 1;
+    }
+    .g-divider {
+      width: 1px;
+      height: 24px;
+      background: #dadce0;
+      margin: 0 4px;
+    }
+    .g-submit-btn {
+      background: none;
+      border: none;
+      cursor: pointer;
+      padding: 6px 8px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .g-suggest-box {
+      display: none;
+      position: absolute;
+      top: 50px;
+      left: 0;
+      right: 0;
+      background: #ffffff;
+      border: 1px solid #dfe1e5;
+      border-radius: 18px;
+      box-shadow: 0 6px 18px rgba(32, 33, 36, 0.18);
+      padding: 8px 0;
+      z-index: 60;
+    }
+    .g-suggest-item {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 9px 18px;
+      font-size: 14px;
+      color: #202124;
+      cursor: pointer;
+    }
+    .g-suggest-item:hover {
+      background: #f1f3f4;
+    }
+    .g-tabs {
+      max-width: 1220px;
+      margin: 0 auto;
+      padding: 0 24px 0 144px;
+      display: flex;
+      gap: 22px;
+      overflow-x: auto;
+    }
+    .g-tab {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 10px 4px 11px;
+      font-size: 14px;
+      color: #5f6368;
+      border-bottom: 3px solid transparent;
+      white-space: nowrap;
+      font-weight: 500;
+    }
+    .g-tab:hover {
+      color: #202124;
+    }
+    .g-tab.active {
+      color: #1a73e8;
+      border-bottom-color: #1a73e8;
+    }
+    .g-main {
+      max-width: 1220px;
+      margin: 0 auto;
+      padding: 14px 24px 48px 144px;
+    }
+    .g-stats {
+      font-size: 13px;
+      color: #70757a;
+      margin-bottom: 18px;
+    }
+    .g-columns {
+      display: flex;
+      gap: 44px;
+      align-items: flex-start;
+    }
+    .g-results-col {
+      flex: 1;
+      max-width: 652px;
+      min-width: 0;
+    }
+    .g-result {
+      margin-bottom: 28px;
+    }
+    .g-cite-row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 4px;
+    }
+    .g-fav-wrap {
+      width: 28px;
+      height: 28px;
+      border-radius: 50%;
+      background: #f1f3f4;
+      border: 1px solid #dadce0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      flex-shrink: 0;
+    }
+    .g-fav {
+      width: 16px;
+      height: 16px;
+      object-fit: contain;
+    }
+    .g-cite-text {
+      min-width: 0;
+    }
+    .g-site-name {
+      font-size: 14px;
+      color: #202124;
+      line-height: 1.3;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .g-url-line {
+      font-size: 12px;
+      color: #4d5156;
+      line-height: 1.3;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .g-title-h3 {
+      margin: 2px 0 4px;
+      font-weight: 400;
+      font-size: 20px;
+      line-height: 1.35;
+    }
+    .g-title-link {
+      color: #1a0dab;
+    }
+    .g-title-link:hover {
+      text-decoration: underline;
+    }
+    .g-title-link:visited {
+      color: #681da8;
+    }
+    .g-snippet {
+      font-size: 14px;
+      line-height: 1.58;
+      color: #4d5156;
+      word-break: break-word;
+    }
+    .g-snippet b, .g-snippet strong {
+      font-weight: 600;
+      color: #202124;
+    }
+    .g-sitelinks {
+      margin-top: 10px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 18px;
+    }
+    .g-sitelink {
+      font-size: 13px;
+      color: #1a0dab;
+    }
+    .g-sitelink:hover {
+      text-decoration: underline;
+    }
+    .g-kp {
+      width: 340px;
+      flex-shrink: 0;
+      border: 1px solid #dadce0;
+      border-radius: 16px;
+      overflow: hidden;
+      background: #ffffff;
+    }
+    .g-kp-img {
+      width: 100%;
+      max-height: 200px;
+      object-fit: cover;
+      display: block;
+      background: #f8f9fa;
+    }
+    .g-kp-body {
+      padding: 16px 18px;
+    }
+    .g-kp-title {
+      margin: 0 0 4px;
+      font-size: 22px;
+      font-weight: 500;
+      color: #202124;
+    }
+    .g-kp-sub {
+      font-size: 13px;
+      color: #5f6368;
+      margin-bottom: 10px;
+    }
+    .g-kp-extract {
+      font-size: 13.5px;
+      line-height: 1.58;
+      color: #4d5156;
+      margin: 0 0 12px;
+    }
+    .g-kp-link {
+      font-size: 13px;
+      color: #1a73e8;
+      font-weight: 500;
+    }
+    .g-kp-link:hover {
+      text-decoration: underline;
+    }
+    .g-related {
+      margin-top: 32px;
+      padding-top: 20px;
+      border-top: 1px solid #ebebeb;
+    }
+    .g-related-heading {
+      font-size: 18px;
+      font-weight: 400;
+      margin: 0 0 14px;
+      color: #202124;
+    }
+    .g-related-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px 14px;
+    }
+    .g-related-chip {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      background: #f1f3f4;
+      border-radius: 24px;
+      padding: 11px 16px;
+      font-size: 14px;
+      color: #202124;
+      transition: background 0.15s;
+    }
+    .g-related-chip:hover {
+      background: #e8eaed;
+    }
+    .g-pager {
+      margin-top: 36px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 18px;
+    }
+    .g-pager-brand {
+      display: flex;
+      align-items: flex-start;
+      font-size: 28px;
+      font-weight: 500;
+      letter-spacing: 1px;
+    }
+    .gb-blue { color: #4285F4; }
+    .gb-red { color: #EA4335; }
+    .gb-yellow { color: #FBBC05; }
+    .gb-green { color: #34A853; }
+    .g-page-num {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      margin: 0 2px;
+    }
+    .g-page-digit {
+      font-size: 13px;
+      color: #4285F4;
+      margin-top: 2px;
+    }
+    .g-page-num.active .g-page-digit {
+      color: #202124;
+      font-weight: 700;
+    }
+    .g-page-nav {
+      font-size: 14px;
+      color: #1a73e8;
+      padding: 6px 10px;
+      border-radius: 6px;
+    }
+    .g-page-nav:hover {
+      background: #e8f0fe;
+    }
+    .g-img-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
+      gap: 16px;
+    }
+    .g-img-card {
+      display: flex;
+      flex-direction: column;
+      border-radius: 12px;
+      overflow: hidden;
+      border: 1px solid #ebebeb;
+      background: #fff;
+      transition: transform 0.15s, box-shadow 0.15s;
+    }
+    .g-img-card:hover {
+      transform: translateY(-2px);
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
+    }
+    .g-img-thumb-box {
+      height: 155px;
+      background: #f1f3f4;
+      overflow: hidden;
+    }
+    .g-img-thumb-box img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .g-img-meta {
+      padding: 8px 10px;
+    }
+    .g-img-domain {
+      font-size: 11px;
+      color: #5f6368;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .g-img-title {
+      font-size: 12.5px;
+      color: #202124;
+      margin-top: 2px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .g-vid-list {
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+      max-width: 720px;
+    }
+    .g-vid-card {
+      display: flex;
+      gap: 16px;
+      padding: 10px;
+      border-radius: 12px;
+      border: 1px solid #ebebeb;
+      transition: background 0.15s;
+    }
+    .g-vid-card:hover {
+      background: #f8f9fa;
+    }
+    .g-vid-thumb {
+      position: relative;
+      width: 192px;
+      height: 108px;
+      border-radius: 8px;
+      overflow: hidden;
+      flex-shrink: 0;
+      background: #000;
+    }
+    .g-vid-thumb img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+    .g-vid-dur {
+      position: absolute;
+      bottom: 6px;
+      right: 6px;
+      background: rgba(0, 0, 0, 0.8);
+      color: #fff;
+      font-size: 11px;
+      padding: 2px 6px;
+      border-radius: 4px;
+    }
+    .g-vid-body {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+    }
+    .g-vid-title {
+      font-size: 17px;
+      color: #1a0dab;
+      line-height: 1.35;
+      margin-bottom: 6px;
+    }
+    .g-vid-card:hover .g-vid-title {
+      text-decoration: underline;
+    }
+    .g-vid-meta {
+      font-size: 13px;
+      color: #4d5156;
+    }
+    .g-news-list {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      max-width: 720px;
+    }
+    .g-news-card {
+      display: block;
+      padding: 14px 16px;
+      border: 1px solid #dadce0;
+      border-radius: 12px;
+      transition: background 0.15s;
+    }
+    .g-news-card:hover {
+      background: #f8f9fa;
+    }
+    .g-news-source {
+      font-size: 12px;
+      font-weight: 600;
+      color: #1a73e8;
+      margin-bottom: 4px;
+    }
+    .g-news-title {
+      font-size: 16px;
+      color: #1a0dab;
+      line-height: 1.4;
+      margin-bottom: 6px;
+    }
+    .g-news-date {
+      font-size: 12px;
+      color: #5f6368;
+    }
+    .g-empty {
+      padding: 32px 0;
+      color: #4d5156;
+      font-size: 15px;
+    }
+    @media (max-width: 960px) {
+      .g-tabs, .g-main { padding-left: 20px; padding-right: 20px; }
+      .g-columns { flex-direction: column; }
+      .g-kp { width: 100%; }
+      .g-related-grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header class="g-header">
+    <div class="g-header-top">
+      <a href="${escapeHtml(`${origin}/?hl=${encodeURIComponent(hl)}`)}" class="g-logo-link" title="Google ホーム">
+        ${googleWordmarkSvg}
+      </a>
+      <div class="g-search-wrap">
+        <form action="${escapeHtml(`${origin}/search`)}" method="GET" class="g-search-form" id="g-search-form">
+          <input type="hidden" name="hl" value="${escapeHtml(hl)}" />
+          ${mode !== "all" ? `<input type="hidden" name="tbm" value="${escapeHtml(mode)}" />` : ""}
+          <input
+            type="text"
+            name="q"
+            id="g-search-input"
+            class="g-search-input"
+            value="${escapeHtml(q)}"
+            autocomplete="off"
+            placeholder="Google で検索..."
+          />
+          <button type="button" class="g-clear-btn" id="g-clear-btn" title="クリア">&times;</button>
+          <span class="g-divider"></span>
+          <button type="submit" class="g-submit-btn" title="検索">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#4285F4" stroke-width="2.2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          </button>
+        </form>
+        <div class="g-suggest-box" id="g-suggest-box"></div>
+      </div>
+    </div>
+    <nav class="g-tabs">
+      <a href="${escapeHtml(makeTabUrl("all"))}" class="g-tab ${mode === "all" ? "active" : ""}">すべて</a>
+      <a href="${escapeHtml(makeTabUrl("isch"))}" class="g-tab ${mode === "isch" ? "active" : ""}">画像</a>
+      <a href="${escapeHtml(makeTabUrl("vid"))}" class="g-tab ${mode === "vid" ? "active" : ""}">動画</a>
+      <a href="${escapeHtml(makeTabUrl("nws"))}" class="g-tab ${mode === "nws" ? "active" : ""}">ニュース</a>
+    </nav>
+  </header>
+
+  <main class="g-main">
+    <div class="g-stats">検索時間: ${escapeHtml(elapsed)} 秒</div>
+    ${
+      mode === "isch"
+        ? imagesHtml
+        : mode === "vid"
+        ? videosHtml
+        : mode === "nws"
+        ? newsHtml
+        : `<div class="g-columns">
+            <div class="g-results-col">
+              ${webResultsHtml}
+              ${relatedHtml}
+              ${paginationHtml}
+            </div>
+            ${knowledgePanelHtml}
+          </div>`
+    }
+  </main>
+
+  <script>
+    (function() {
+      var input = document.getElementById("g-search-input");
+      var clearBtn = document.getElementById("g-clear-btn");
+      var suggestBox = document.getElementById("g-suggest-box");
+      var origin = ${JSON.stringify(origin)};
+      var hl = ${JSON.stringify(hl)};
+      var mode = ${JSON.stringify(mode)};
+
+      if (clearBtn && input) {
+        clearBtn.addEventListener("click", function() {
+          input.value = "";
+          input.focus();
+          if (suggestBox) suggestBox.style.display = "none";
+        });
+      }
+
+      var debounceTimer = null;
+      if (input && suggestBox) {
+        input.addEventListener("input", function() {
+          var val = input.value.trim();
+          if (debounceTimer) clearTimeout(debounceTimer);
+          if (!val) {
+            suggestBox.style.display = "none";
+            return;
+          }
+          debounceTimer = setTimeout(function() {
+            fetch("/api/google-suggest?q=" + encodeURIComponent(val) + "&hl=" + encodeURIComponent(hl))
+              .then(function(r) { return r.json(); })
+              .then(function(list) {
+                if (!Array.isArray(list) || list.length === 0) {
+                  suggestBox.style.display = "none";
+                  return;
+                }
+                suggestBox.innerHTML = "";
+                list.forEach(function(item) {
+                  var div = document.createElement("div");
+                  div.className = "g-suggest-item";
+                  div.textContent = item;
+                  div.addEventListener("mousedown", function(ev) {
+                    ev.preventDefault();
+                    var url = origin + "/search?q=" + encodeURIComponent(item) + "&hl=" + encodeURIComponent(hl) + (mode !== "all" ? "&tbm=" + encodeURIComponent(mode) : "");
+                    window.parent.postMessage({ type: "IFRAME_NAVIGATE", url: url }, "*");
+                  });
+                  suggestBox.appendChild(div);
+                });
+                suggestBox.style.display = "block";
+              })
+              .catch(function() {});
+          }, 180);
+        });
+        input.addEventListener("blur", function() {
+          setTimeout(function() { suggestBox.style.display = "none"; }, 150);
+        });
+      }
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+/**
+ * 本物のマルチWebブラウザ用 Iframe制限バイパス・リバースプロキシAPI
+ */
+app.get("/api/proxy", async (req, res) => {
+  const targetUrl = req.query.url as string;
+  if (
+    !targetUrl ||
+    targetUrl.includes("about:blank") ||
+    targetUrl.trim().startsWith("about:") ||
+    targetUrl.trim().startsWith("chrome://")
+  ) {
+    return res.status(200).send("<!DOCTYPE html><html><head><title>New Tab</title></head><body></body></html>");
+  }
+
+  try {
+    let formattedUrl = targetUrl.trim();
+
+    if (!/^https?:\/\//i.test(formattedUrl)) {
+      if (/^[a-z]+:/i.test(formattedUrl)) {
+        return res.status(400).send("Unsupported protocol");
+      }
+      formattedUrl = "https://" + formattedUrl;
+    }
+
+    let parsedTarget: URL;
+    try {
+      parsedTarget = new URL(formattedUrl);
+    } catch {
+      return res.status(400).send("Invalid URL format");
+    }
+
+    const isGoogleMainHost = /^(www\.)?google\.[a-z.]+$/i.test(parsedTarget.hostname);
+
+    // Google 検索結果ページは、2026モダンUI + 実検索インデックス（Yahoo! JAPAN / Bing / YouTube / Google News / Wikipedia）でレンダリング
+    if (isGoogleMainHost && parsedTarget.pathname === "/search" && (parsedTarget.searchParams.get("q") || "").trim()) {
+      const modernGoogleHtml = await renderModernGoogleSearchHtml(parsedTarget);
+      const interceptBridge = `
+      <script>
+        (function() {
+          var realParent = window.parent;
+          window.addEventListener("click", function(e) {
+            var curr = e.target;
+            while (curr && curr !== document && curr !== document.body) {
+              if (curr.tagName === "A") {
+                var href = curr.getAttribute("href");
+                if (href && /^https?:/i.test(href)) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  realParent.postMessage({ type: "IFRAME_NAVIGATE", url: href }, "*");
+                  return false;
+                }
+                break;
+              }
+              curr = curr.parentElement;
+            }
+          }, true);
+          window.addEventListener("submit", function(e) {
+            var form = e.target;
+            if (!form || form.tagName !== "FORM") return;
+            var action = form.getAttribute("action") || ${JSON.stringify(parsedTarget.origin + "/search")};
+            try {
+              var u = new URL(action, ${JSON.stringify(parsedTarget.origin)});
+              var fd = new FormData(form);
+              fd.forEach(function(val, key) {
+                if (key && typeof val === "string") u.searchParams.set(key, val);
+              });
+              e.preventDefault();
+              e.stopPropagation();
+              realParent.postMessage({ type: "IFRAME_NAVIGATE", url: u.toString() }, "*");
+              return false;
+            } catch(err) {}
+          }, true);
+        })();
+      </script>`;
+      const finalHtml = modernGoogleHtml.replace("</body>", `${interceptBridge}</body>`);
+      res.setHeader("Content-Type", "text/html; charset=utf-8");
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      return res.status(200).send(finalHtml);
+    }
+
+    // Google トップページ (/ /webhp /imghp) は igu=1 + 最新Chrome UA でモダンな本物Googleホームを取得
+    let fetchUrl = formattedUrl;
+    if (isGoogleMainHost && (parsedTarget.pathname === "/" || parsedTarget.pathname === "/webhp" || parsedTarget.pathname === "/imghp" || parsedTarget.pathname === "/search")) {
+      const u = new URL(formattedUrl);
+      if (u.pathname === "/search" && !u.searchParams.get("q")) {
+        u.pathname = "/";
+      }
+      if (!u.searchParams.has("igu")) {
+        u.searchParams.set("igu", "1");
+      }
+      fetchUrl = u.toString();
+    }
+
+    console.log(`[Proxy Request] Target URL: ${fetchUrl}`);
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 10000);
+
+    const response = await fetch(fetchUrl, {
+      signal: controller.signal,
+      headers: {
+        "User-Agent": MODERN_CHROME_UA,
+        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+        "Accept-Language": "ja,en-US;q=0.7,en;q=0.3",
+      },
+    });
+
+    clearTimeout(timeoutId);
+
+    const finalUrl = response.url || fetchUrl;
+
+    if (!response.ok) {
+      console.warn(`[Proxy Warning] Failed to fetch. Status: ${response.status}`);
+    }
+
+    const contentType = response.headers.get("content-type") || "";
+
+    if (!response.ok && contentType.includes("text/html")) {
+      let errorTitle = "プロキシ接続エラー";
+      let errorDesc = `対象のウェブサイトがエラーを返しました（ステータスコード: ${response.status}）。`;
+      if (response.status === 429) {
+        errorTitle = "アクセス制限エラー (429 Too Many Requests)";
+        errorDesc =
+          "対象のサイトからリクエスト過多と判定されました。共有サーバーのプロキシIPアドレスからのアクセスが一時的に制限されています。数秒置いて再度お試しいただくか、別なURLを入力してください。";
+      } else if (response.status === 403) {
+        errorTitle = "アクセス拒否エラー (403 Forbidden)";
+        errorDesc =
+          "対象のサイトはプロキシサーバー経由の閲覧を拒否しています。セキュリティ保護レベルが高い一部のサービスや、ログイン情報が必要なサイトは直接ブラウザからアクセスする必要があります。";
+      }
+
+      res.status(response.status).send(`
+        <html>
+        <head>
+          <meta charset="UTF-8">
+          <title>${errorTitle}</title>
+        </head>
+        <body style="background:#0c0c0d;color:#fbfbfe;font-family:sans-serif;padding:32px;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;box-sizing:border-box;">
+          <div style="max-width:520px;width:100%;background:#1c1b22;border:1px solid #2b2a33;border-radius:12px;padding:32px;box-shadow:0 8px 24px rgba(0,0,0,0.6);text-align:center;">
+            <div style="font-size:48px;margin-bottom:20px;user-select:none;">⚠️</div>
+            <h3 style="color:#ff5555;margin:0 0 16px 0;font-size:20px;font-weight:600;letter-spacing:-0.01em;">${errorTitle}</h3>
+            <p style="font-size:14px;color:#bfbfc9;line-height:1.6;margin:0 0 24px 0;">${errorDesc}</p>
+            <div style="background:#2b2a33;padding:10px 14px;border-radius:6px;word-break:break-all;font-size:12px;color:#7c7c82;font-family:monospace;text-align:left;">
+              URL: <span style="color:#bfbfc9;">${escapeHtml(finalUrl)}</span>
+            </div>
+          </div>
+        </body>
+        </html>
+      `);
+      return;
+    }
+
+    res.status(response.status);
+    for (const [key, value] of response.headers.entries()) {
+      const lowerKey = key.toLowerCase();
+      if (
+        lowerKey === "x-frame-options" ||
+        lowerKey === "content-security-policy" ||
+        lowerKey === "content-security-policy-report-only" ||
+        lowerKey === "clear-site-data" ||
+        lowerKey === "cross-origin-embedder-policy" ||
+        lowerKey === "cross-origin-opener-policy" ||
+        lowerKey === "cross-origin-resource-policy" ||
+        lowerKey === "access-control-allow-origin" ||
+        lowerKey === "content-encoding" ||
+        lowerKey === "content-length" ||
+        lowerKey === "transfer-encoding" ||
+        lowerKey === "connection"
+      ) {
+        continue;
+      }
+      res.setHeader(key, value);
+    }
+
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+
+    if (contentType.includes("text/html")) {
+      let body = await response.text();
+
+      body = body.replace(/<meta[^>]*http-equiv=["']?(Content-Security-Policy|X-Frame-Options)["']?[^>]*>/gi, "");
+
+      const baseTag = `<base href="${finalUrl}" target="_self">`;
+      const syncScriptUrl = finalUrl !== formattedUrl && !isGoogleMainHost ? JSON.stringify(finalUrl) : "null";
+
+      const interceptScript = `
+      <script>
+        (function() {
+          var realParent = window.parent;
+
+          try {
+            window.onbeforeunload = null;
+            Object.defineProperty(window, 'top', { get: function() { return window; }, configurable: true });
+            Object.defineProperty(window, 'parent', { get: function() { return window; }, configurable: true });
+          } catch(e) {}
+
+          var redirectedUrl = ${syncScriptUrl};
+          if (redirectedUrl) {
+            try {
+              realParent.postMessage({ type: "IFRAME_URL_SYNC", url: redirectedUrl }, "*");
+            } catch(e) {}
+          }
+
+          function extractCleanUrl(rawUrl) {
+            if (!rawUrl) return rawUrl;
+            try {
+              var parsed = new URL(rawUrl, document.baseURI || window.location.href);
+
+              if (parsed.pathname === "/url" || parsed.pathname.endsWith("/url")) {
+                var target = parsed.searchParams.get("q") || parsed.searchParams.get("url");
+                if (target && /^https?:/i.test(target)) {
+                  return target;
+                }
+              }
+
+              if (parsed.pathname === "/l/" || parsed.pathname === "/l") {
+                var uddg = parsed.searchParams.get("uddg");
+                if (uddg && /^https?:/i.test(uddg)) {
+                  return decodeURIComponent(uddg);
+                }
+              }
+
+              if (parsed.hostname.indexOf("bing.com") !== -1 && parsed.pathname.indexOf("/ck/a") !== -1) {
+                var u = parsed.searchParams.get("u");
+                if (u && u.indexOf("a1") === 0) {
+                  var b64 = u.slice(2).replace(/-/g, "+").replace(/_/g, "/");
+                  while (b64.length % 4) b64 += "=";
+                  var bin = atob(b64);
+                  var bytes = new Uint8Array(bin.length);
+                  for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                  var decoded = new TextDecoder().decode(bytes);
+                  if (/^https?:/i.test(decoded)) return decoded;
+                  if (decoded.indexOf("/") === 0) return "https://www.bing.com" + decoded;
+                }
+              }
+
+              return parsed.toString();
+            } catch(e) {}
+            return rawUrl;
+          }
+
+          function navigateParent(cleanUrl) {
+            if (!cleanUrl) return;
+            try {
+              realParent.postMessage({
+                type: "IFRAME_NAVIGATE",
+                url: cleanUrl
+              }, "*");
+            } catch(e) {}
+          }
+
+          function handleLinkInteraction(e) {
+            var curr = e.target;
+            var anchor = null;
+            while (curr && curr !== document && curr !== document.body) {
+              if (curr.tagName === "A") {
+                anchor = curr;
+                break;
+              }
+              curr = curr.parentElement;
+            }
+            if (anchor) {
+              anchor.target = "_self";
+              var rawHref = anchor.getAttribute("href") || anchor.href;
+              if (rawHref && rawHref.indexOf("javascript:") !== 0 && rawHref.indexOf("#") !== 0) {
+                var fullHref = anchor.href || rawHref;
+                var cleanHref = extractCleanUrl(fullHref);
+                if (cleanHref && /^https?:/i.test(cleanHref)) {
+                  navigateParent(cleanHref);
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+                  return false;
+                }
+              }
+            }
+          }
+
+          window.addEventListener("click", handleLinkInteraction, true);
+
+          window.open = function(url) {
+            if (url) {
+              var clean = extractCleanUrl(url);
+              navigateParent(clean);
+            }
+            return null;
+          };
+
+          window.addEventListener("submit", function(e) {
+            var form = e.target;
+            if (!form || form.tagName !== "FORM") return;
+            form.target = "_self";
+            var method = (form.method || "get").toLowerCase();
+            var rawAction = form.getAttribute("action");
+            var baseUri = document.baseURI || window.location.href;
+            var targetUrlObj;
+            try {
+              if (rawAction && rawAction.trim() !== "") {
+                targetUrlObj = new URL(rawAction, baseUri);
+              } else {
+                var cur = new URL(baseUri);
+                targetUrlObj = new URL(cur.origin + cur.pathname);
+              }
+            } catch(err) {
+              return;
+            }
+
+            var isDdgForm = method === "post" && /duckduckgo\\.com\\/(html|lite)/i.test(targetUrlObj.toString());
+            if (method === "get" || isDdgForm) {
+              try {
+                var formData = new FormData(form);
+                var seenKeys = {};
+                formData.forEach(function(_, key) {
+                  if (key && !seenKeys[key]) {
+                    targetUrlObj.searchParams.delete(key);
+                    seenKeys[key] = true;
+                  }
+                });
+                formData.forEach(function(val, key) {
+                  if (key && typeof val === "string") {
+                    targetUrlObj.searchParams.append(key, val);
+                  }
+                });
+                targetUrlObj.searchParams.delete("igu");
+                var cleanFullUrl = extractCleanUrl(targetUrlObj.toString());
+                navigateParent(cleanFullUrl);
+                e.preventDefault();
+                e.stopPropagation();
+                if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+                return false;
+              } catch(err) {}
+            }
+          }, true);
+        })();
+      </script>
+      `;
+
+      const injection = `\n${baseTag}\n${interceptScript}\n`;
+
+      if (/<head[^>]*>/i.test(body)) {
+        body = body.replace(/<head[^>]*>/i, `$&${injection}`);
+      } else if (/<html[^>]*>/i.test(body)) {
+        body = body.replace(/<html[^>]*>/i, `$&<head>${injection}</head>`);
+      } else {
+        body = injection + body;
+      }
+
+      res.send(body);
+    } else {
+      const buffer = await response.arrayBuffer();
+      res.send(Buffer.from(buffer));
+    }
+  } catch (err: any) {
+    console.error("Proxy Error:", err);
+    res.status(500).send(`<html><body style="background:#0c0c0d;color:#fbfbfe;font-family:sans-serif;padding:24px;text-align:center;">
+      <h3 style="color:#ff5555;">プロキシ接続エラー</h3>
+      <p style="font-size:14px;color:#bfbfc9;">指定されたURL: <code style="background:#1c1b22;padding:2px 6px;border-radius:4px;">${escapeHtml(targetUrl)}</code></p>
+      <p style="font-size:12px;color:#7c7c82;">エラー原因: ${escapeHtml(err.message)}</p>
+    </body></html>`);
+  }
+});
+
+// Vite ミドルウェアの設定 (開発環境と本番環境の出し分け)
+async function startServer() {
+  const httpServer = http.createServer(app);
+
+  if (process.env.NODE_ENV !== "production") {
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        hmr: process.env.DISABLE_HMR === "true" ? false : { server: httpServer },
+      },
+      appType: "spa",
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.join(process.cwd(), "dist");
+    app.use(express.static(distPath));
+    app.get("*", (req, res) => {
+      res.sendFile(path.join(distPath, "index.html"));
+    });
+  }
+
+  httpServer.listen(PORT, "0.0.0.0", () => {
+    console.log(`Server running on http://localhost:${PORT}`);
+  });
+}
+
+startServer();
