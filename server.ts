@@ -105,28 +105,67 @@ function extractJsonAfterMarker(html: string, markerRegex: RegExp): any | null {
   return null;
 }
 
-async function searchYoutubeVideos(query: string, hl = "ja"): Promise<YoutubeVideoItem[]> {
+async function searchYoutubeVideos(
+  query: string,
+  hl = "ja",
+  continuation = ""
+): Promise<{ videos: YoutubeVideoItem[]; continuation: string | null }> {
   const gl = hl === "en" ? "US" : "JP";
-  const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}&hl=${hl}&gl=${gl}`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 9000);
   try {
-    const resp = await fetch(searchUrl, {
-      signal: controller.signal,
-      headers: {
-        "User-Agent": MODERN_CHROME_UA,
-        "Accept-Language": `${hl},en-US;q=0.8,en;q=0.6`,
-      },
-    });
-    const html = await resp.text();
-    const data = extractJsonAfterMarker(html, /var ytInitialData\s*=\s*\{/);
-    if (!data) return [];
+    let data: any = null;
+    if (continuation) {
+      const resp = await fetch("https://www.youtube.com/youtubei/v1/search?prettyPrint=false", {
+        method: "POST",
+        signal: controller.signal,
+        headers: {
+          "Content-Type": "application/json",
+          "User-Agent": MODERN_CHROME_UA,
+          "Accept-Language": `${hl},en-US;q=0.8,en;q=0.6`,
+        },
+        body: JSON.stringify({
+          context: {
+            client: {
+              clientName: "WEB",
+              clientVersion: "2.20261130.09.00",
+              hl,
+              gl,
+            },
+          },
+          continuation,
+        }),
+      });
+      if (!resp.ok) return { videos: [], continuation: null };
+      data = await resp.json();
+    } else {
+      const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}&hl=${hl}&gl=${gl}`;
+      const resp = await fetch(searchUrl, {
+        signal: controller.signal,
+        headers: {
+          "User-Agent": MODERN_CHROME_UA,
+          "Accept-Language": `${hl},en-US;q=0.8,en;q=0.6`,
+        },
+      });
+      const html = await resp.text();
+      data = extractJsonAfterMarker(html, /var ytInitialData\s*=\s*\{/);
+    }
+    if (!data) return { videos: [], continuation: null };
 
     const videos: YoutubeVideoItem[] = [];
+    const shortsVideos: YoutubeVideoItem[] = [];
     const seen = new Set<string>();
+    let nextToken: string | null = null;
 
     const walk = (node: any) => {
       if (!node || typeof node !== "object") return;
+      if (
+        !nextToken &&
+        node.continuationItemRenderer?.continuationEndpoint?.continuationCommand?.token &&
+        typeof node.continuationItemRenderer.continuationEndpoint.continuationCommand.token === "string"
+      ) {
+        nextToken = node.continuationItemRenderer.continuationEndpoint.continuationCommand.token;
+      }
       if (node.videoRenderer && node.videoRenderer.videoId) {
         const vr = node.videoRenderer;
         if (!seen.has(vr.videoId)) {
@@ -172,6 +211,24 @@ async function searchYoutubeVideos(query: string, hl = "ja"): Promise<YoutubeVid
           });
         }
       }
+      if (node.shortsLockupViewModel) {
+        const s = node.shortsLockupViewModel;
+        const vid =
+          s.onTap?.innertubeCommand?.reelWatchEndpoint?.videoId ||
+          (typeof s.entityId === "string" ? s.entityId.replace(/^shorts-shelf-item-/, "") : "");
+        if (/^[a-zA-Z0-9_-]{11}$/.test(vid) && !seen.has(vid)) {
+          seen.add(vid);
+          shortsVideos.push({
+            id: vid,
+            title: s.overlayMetadata?.primaryText?.content || s.accessibilityText || "YouTube Shorts",
+            author: "YouTube Shorts",
+            duration: "Shorts",
+            views: s.overlayMetadata?.secondaryText?.content || "",
+            published: "",
+            thumbnail: `https://i.ytimg.com/vi/${vid}/mqdefault.jpg`,
+          });
+        }
+      }
       if (Array.isArray(node)) {
         for (const item of node) walk(item);
       } else {
@@ -180,10 +237,10 @@ async function searchYoutubeVideos(query: string, hl = "ja"): Promise<YoutubeVid
     };
 
     walk(data);
-    return videos.slice(0, 24);
+    return { videos: [...videos, ...shortsVideos].slice(0, 36), continuation: nextToken };
   } catch (err) {
     console.error("YouTube search error:", err);
-    return [];
+    return { videos: [], continuation: null };
   } finally {
     clearTimeout(timer);
   }
@@ -193,6 +250,7 @@ app.get("/api/youtube/search", async (req, res) => {
   const q = ((req.query.q as string) || "").trim();
   const category = ((req.query.category as string) || "all").trim();
   const hl = ((req.query.hl as string) || "ja").trim();
+  const continuation = ((req.query.continuation as string) || "").trim();
 
   const categoryQueries: Record<string, string> = {
     all: "人気 動画 日本",
@@ -204,8 +262,8 @@ app.get("/api/youtube/search", async (req, res) => {
   };
 
   const effectiveQuery = q || categoryQueries[category] || categoryQueries.all;
-  const videos = await searchYoutubeVideos(effectiveQuery, hl);
-  res.json({ query: q, category, videos });
+  const data = await searchYoutubeVideos(effectiveQuery, hl, continuation);
+  res.json({ query: q, category, videos: data.videos, continuation: data.continuation });
 });
 
 app.get("/api/youtube/video", async (req, res) => {
@@ -711,6 +769,26 @@ async function fetchYahooImages(query: string, start: number, hl: string): Promi
   }
 }
 
+async function fetchImageBatch(query: string, start: number, hl: string): Promise<ImageResultItem[]> {
+  const [p1, p2] = await Promise.all([
+    fetchYahooImages(query, start, hl),
+    fetchYahooImages(query, start + 20, hl),
+  ]);
+  const combined: ImageResultItem[] = [];
+  const seen = new Set<string>();
+  for (const item of [...p1, ...p2]) {
+    const key = item.turl || item.murl;
+    if (key && !seen.has(key)) {
+      seen.add(key);
+      combined.push(item);
+    }
+  }
+  if (combined.length === 0) {
+    return await fetchBingImages(query, start, hl);
+  }
+  return combined;
+}
+
 async function fetchBingImages(query: string, start: number, hl: string): Promise<ImageResultItem[]> {
   try {
     const first = Math.max(1, start + 1);
@@ -912,17 +990,17 @@ async function renderModernGoogleSearchHtml(targetUrl: URL): Promise<string> {
   let wiki: Awaited<ReturnType<typeof fetchWikipediaSummary>> = null;
   let imageResults: ImageResultItem[] = [];
   let videoResults: YoutubeVideoItem[] = [];
+  let videoContinuation: string | null = null;
   let newsResults: NewsResultItem[] = [];
 
   if (mode === "aim") {
     // AI Mode fetches dynamically from /api/ai-mode on the client side for instant UI & follow-ups
   } else if (mode === "isch") {
-    imageResults = await fetchYahooImages(q, start, hl);
-    if (imageResults.length === 0) {
-      imageResults = await fetchBingImages(q, start, hl);
-    }
+    imageResults = await fetchImageBatch(q, start, hl);
   } else if (mode === "vid") {
-    videoResults = await searchYoutubeVideos(q, hl);
+    const vidData = await searchYoutubeVideos(q, hl);
+    videoResults = vidData.videos;
+    videoContinuation = vidData.continuation;
   } else if (mode === "nws") {
     newsResults = await fetchGoogleNewsRss(q, hl);
   } else {
@@ -1016,7 +1094,7 @@ async function renderModernGoogleSearchHtml(targetUrl: URL): Promise<string> {
     : `<div class="g-empty">「<b>${escapeHtml(q)}</b>」に一致する検索結果が見つかりませんでした。別のキーワードをお試しください。</div>`;
 
   const imagesHtml = imageResults.length
-    ? `<div class="g-img-grid">${imageResults
+    ? `<div class="g-img-grid" id="g-img-grid">${imageResults
         .map(
           (img) => `
         <a href="${escapeHtml(img.purl)}" class="g-img-card" title="${escapeHtml(img.title)}">
@@ -1029,11 +1107,14 @@ async function renderModernGoogleSearchHtml(targetUrl: URL): Promise<string> {
           </div>
         </a>`
         )
-        .join("")}</div>`
+        .join("")}</div>
+        <div class="g-load-more-wrap">
+          <button type="button" id="g-load-more-btn" class="g-load-more-btn">もっと表示</button>
+        </div>`
     : `<div class="g-empty">画像が見つかりませんでした。</div>`;
 
   const videosHtml = videoResults.length
-    ? `<div class="g-vid-list">${videoResults
+    ? `<div class="g-vid-list" id="g-vid-list">${videoResults
         .map(
           (v) => `
         <a href="https://www.youtube.com/watch?v=${escapeHtml(v.id)}" class="g-vid-card">
@@ -1047,7 +1128,14 @@ async function renderModernGoogleSearchHtml(targetUrl: URL): Promise<string> {
           </div>
         </a>`
         )
-        .join("")}</div>`
+        .join("")}</div>
+        ${
+          videoContinuation
+            ? `<div class="g-load-more-wrap g-vid-more">
+                <button type="button" id="g-load-more-btn" class="g-load-more-btn">もっと表示</button>
+              </div>`
+            : ""
+        }`
     : `<div class="g-empty">動画が見つかりませんでした。</div>`;
 
   const newsHtml = newsResults.length
@@ -1623,6 +1711,38 @@ async function renderModernGoogleSearchHtml(targetUrl: URL): Promise<string> {
       color: #4d5156;
       font-size: 15px;
     }
+    .g-load-more-wrap {
+      margin-top: 24px;
+      display: flex;
+      justify-content: center;
+    }
+    .g-load-more-wrap.g-vid-more {
+      max-width: 720px;
+    }
+    .g-load-more-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      min-width: 240px;
+      padding: 11px 28px;
+      border-radius: 24px;
+      background: #f1f3f4;
+      border: 1px solid #dadce0;
+      color: #202124;
+      font-size: 14px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    .g-load-more-btn:hover:not(:disabled) {
+      background: #e8eaed;
+      border-color: #c6c9ce;
+    }
+    .g-load-more-btn:disabled {
+      opacity: 0.65;
+      cursor: default;
+    }
     .g-tab-ai {
       gap: 6px;
     }
@@ -1916,6 +2036,17 @@ async function renderModernGoogleSearchHtml(targetUrl: URL): Promise<string> {
       var hl = ${JSON.stringify(hl)};
       var mode = ${JSON.stringify(mode)};
       var initialQuery = ${JSON.stringify(q)};
+      var imgOffset = ${start + 40};
+      var vidContinuation = ${JSON.stringify(videoContinuation)};
+
+      function escapeHtmlClient(s) {
+        return String(s || "")
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
+      }
 
       if (clearBtn && input) {
         clearBtn.addEventListener("click", function() {
@@ -1965,6 +2096,116 @@ async function renderModernGoogleSearchHtml(targetUrl: URL): Promise<string> {
         });
       }
 
+      var loadMoreBtn = document.getElementById("g-load-more-btn");
+      if (loadMoreBtn && (mode === "isch" || mode === "vid")) {
+        var seenMoreKeys = {};
+        if (mode === "isch") {
+          var existingImgs = document.querySelectorAll("#g-img-grid img");
+          for (var ei = 0; ei < existingImgs.length; ei++) {
+            var srcAttr = existingImgs[ei].getAttribute("src");
+            if (srcAttr) seenMoreKeys[srcAttr] = true;
+          }
+        } else {
+          var existingVids = document.querySelectorAll("#g-vid-list a");
+          for (var evi = 0; evi < existingVids.length; evi++) {
+            var hrefAttr = existingVids[evi].getAttribute("href");
+            if (hrefAttr) seenMoreKeys[hrefAttr] = true;
+          }
+        }
+
+        loadMoreBtn.addEventListener("click", function() {
+          if (loadMoreBtn.disabled) return;
+          loadMoreBtn.disabled = true;
+          loadMoreBtn.textContent = "読み込み中...";
+          var qs = "q=" + encodeURIComponent(initialQuery) + "&mode=" + encodeURIComponent(mode) + "&hl=" + encodeURIComponent(hl);
+          if (mode === "isch") {
+            qs += "&offset=" + encodeURIComponent(String(imgOffset));
+          } else {
+            qs += "&continuation=" + encodeURIComponent(vidContinuation || "");
+          }
+          fetch("/api/google-more?" + qs)
+            .then(function(r) { return r.json(); })
+            .then(function(data) {
+              var items = Array.isArray(data && data.items) ? data.items : [];
+              var added = 0;
+              if (mode === "isch") {
+                var grid = document.getElementById("g-img-grid");
+                if (grid) {
+                  items.forEach(function(img) {
+                    var key = img.turl || img.murl || "";
+                    if (!key || seenMoreKeys[key]) return;
+                    seenMoreKeys[key] = true;
+                    added++;
+                    var a = document.createElement("a");
+                    a.className = "g-img-card";
+                    a.href = img.purl || img.murl || key;
+                    a.title = img.title || "";
+                    a.innerHTML =
+                      '<div class="g-img-thumb-box">' +
+                        '<img src="' + escapeHtmlClient(img.turl || img.murl) + '" alt="' + escapeHtmlClient(img.title || "") + '" loading="lazy" onerror="this.onerror=null;this.src=\\'' + escapeHtmlClient(img.murl || img.turl) + '\\'" />' +
+                      '</div>' +
+                      '<div class="g-img-meta">' +
+                        '<div class="g-img-domain">' + escapeHtmlClient(img.domain || "") + '</div>' +
+                        '<div class="g-img-title">' + escapeHtmlClient(img.title || "") + '</div>' +
+                      '</div>';
+                    grid.appendChild(a);
+                  });
+                }
+                if (typeof data.nextOffset === "number") {
+                  imgOffset = data.nextOffset;
+                } else {
+                  imgOffset += 40;
+                }
+                if (added === 0 || !data.hasMore) {
+                  loadMoreBtn.textContent = "これ以上の画像はありません";
+                  loadMoreBtn.disabled = true;
+                } else {
+                  loadMoreBtn.textContent = "もっと表示";
+                  loadMoreBtn.disabled = false;
+                }
+              } else {
+                var list = document.getElementById("g-vid-list");
+                if (list) {
+                  items.forEach(function(v) {
+                    var vUrl = "https://www.youtube.com/watch?v=" + String(v.id || "");
+                    if (!v.id || seenMoreKeys[vUrl]) return;
+                    seenMoreKeys[vUrl] = true;
+                    added++;
+                    var a = document.createElement("a");
+                    a.className = "g-vid-card";
+                    a.href = vUrl;
+                    var metaParts = ["YouTube", v.author || "YouTube"];
+                    if (v.views) metaParts.push(v.views);
+                    if (v.published) metaParts.push(v.published);
+                    a.innerHTML =
+                      '<div class="g-vid-thumb">' +
+                        '<img src="' + escapeHtmlClient(v.thumbnail || ("https://i.ytimg.com/vi/" + v.id + "/mqdefault.jpg")) + '" alt="' + escapeHtmlClient(v.title || "") + '" loading="lazy" />' +
+                        '<span class="g-vid-dur">' + escapeHtmlClient(v.duration || "動画") + '</span>' +
+                      '</div>' +
+                      '<div class="g-vid-body">' +
+                        '<div class="g-vid-title">' + escapeHtmlClient(v.title || "") + '</div>' +
+                        '<div class="g-vid-meta">' + escapeHtmlClient(metaParts.join(" · ")) + '</div>' +
+                      '</div>';
+                    list.appendChild(a);
+                  });
+                }
+                vidContinuation = (data && data.continuation) || "";
+                if (!vidContinuation || added === 0) {
+                  loadMoreBtn.textContent = "これ以上の動画はありません";
+                  loadMoreBtn.disabled = true;
+                } else {
+                  loadMoreBtn.textContent = "もっと表示";
+                  loadMoreBtn.disabled = false;
+                }
+              }
+            })
+            .catch(function() {
+              loadMoreBtn.textContent = "再試行（もっと表示）";
+              loadMoreBtn.disabled = false;
+            });
+        });
+      }
+
       if (mode === "aim") {
         var threadEl = document.getElementById("g-aim-thread");
         var sourceListEl = document.getElementById("g-aim-source-list");
@@ -1972,15 +2213,6 @@ async function renderModernGoogleSearchHtml(targetUrl: URL): Promise<string> {
         var followupInput = document.getElementById("g-aim-followup-input");
         var followupBtn = document.getElementById("g-aim-followup-btn");
         var conversation = [];
-
-        function escapeHtmlClient(s) {
-          return String(s || "")
-            .replace(/&/g, "&amp;")
-            .replace(/</g, "&lt;")
-            .replace(/>/g, "&gt;")
-            .replace(/"/g, "&quot;")
-            .replace(/'/g, "&#39;");
-        }
 
         function renderMarkdownSafe(md) {
           var escaped = escapeHtmlClient(md);
@@ -2195,6 +2427,39 @@ async function renderModernGoogleSearchHtml(targetUrl: URL): Promise<string> {
 </body>
 </html>`;
 }
+
+app.get("/api/google-more", async (req, res) => {
+  const q = ((req.query.q as string) || "").trim();
+  const mode = ((req.query.mode as string) || "isch").trim();
+  const hl = ((req.query.hl as string) || "ja").trim();
+  const offset = Math.max(0, parseInt((req.query.offset as string) || "0", 10) || 0);
+  const continuation = ((req.query.continuation as string) || "").trim();
+  if (!q) return res.json({ items: [], hasMore: false });
+
+  if (mode === "isch") {
+    let items = await fetchImageBatch(q, offset, hl);
+    if (items.length === 0) {
+      items = await fetchBingImages(q, offset, hl);
+    }
+    return res.json({
+      items,
+      nextOffset: offset + 40,
+      hasMore: items.length > 0,
+    });
+  }
+
+  if (mode === "vid") {
+    if (!continuation) return res.json({ items: [], continuation: null, hasMore: false });
+    const vidData = await searchYoutubeVideos(q, hl, continuation);
+    return res.json({
+      items: vidData.videos,
+      continuation: vidData.continuation,
+      hasMore: Boolean(vidData.continuation && vidData.videos.length > 0),
+    });
+  }
+
+  return res.json({ items: [], hasMore: false });
+});
 
 /**
  * 本物のマルチWebブラウザ用 Iframe制限バイパス・リバースプロキシAPI

@@ -721,6 +721,10 @@ export default function App() {
                   isYoutubeUrl(t.url) ? (
                     <YouTubePlayerView
                       url={t.url}
+                      apiBaseUrl={
+                        (settings.customProxyUrl && settings.customProxyUrl.trim().replace(/\/+$/, "")) ||
+                        (!isLocalBackendHost() ? DEFAULT_WORKER_PROXY_URL : "")
+                      }
                       onNavigate={(newUrl) => handleNavigate(newUrl)}
                       onTitleChange={(newTitle) => handleUpdateTabTitle(t.id, newTitle)}
                     />

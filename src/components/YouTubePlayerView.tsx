@@ -22,6 +22,7 @@ import { extractYoutubeId, extractYoutubeSearchQuery } from "../utils/youtube";
 
 interface YouTubePlayerViewProps {
   url: string;
+  apiBaseUrl?: string;
   onNavigate: (newUrl: string) => void;
   onTitleChange?: (title: string) => void;
 }
@@ -73,7 +74,12 @@ const CATEGORIES = [
   { id: "relax", label: "作業用BGM", icon: Coffee },
 ];
 
-export default function YouTubePlayerView({ url, onNavigate, onTitleChange }: YouTubePlayerViewProps) {
+export default function YouTubePlayerView({
+  url,
+  apiBaseUrl = "",
+  onNavigate,
+  onTitleChange,
+}: YouTubePlayerViewProps) {
   const [videoId, setVideoId] = useState<string | null>(() => extractYoutubeId(url));
   const [searchQuery, setSearchQuery] = useState<string>(() => extractYoutubeSearchQuery(url) || "");
   const [activeSearchTerm, setActiveSearchTerm] = useState<string>(() => extractYoutubeSearchQuery(url) || "");
@@ -88,7 +94,9 @@ export default function YouTubePlayerView({ url, onNavigate, onTitleChange }: Yo
 
   const [videos, setVideos] = useState<VideoItem[]>([]);
   const [relatedVideos, setRelatedVideos] = useState<VideoItem[]>([]);
+  const [continuation, setContinuation] = useState<string | null>(null);
   const [isLoadingList, setIsLoadingList] = useState(false);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
 
   const [embedMode, setEmbedMode] = useState<"standard" | "nocookie">("standard");
   const [reloadNonce, setReloadNonce] = useState(0);
@@ -108,19 +116,23 @@ export default function YouTubePlayerView({ url, onNavigate, onTitleChange }: Yo
     }
   }, [url]);
 
+  const normalizedBaseUrl = apiBaseUrl ? apiBaseUrl.trim().replace(/\/+$/, "") : "";
+
   // 検索 / カテゴリ一覧を取得
   const fetchVideos = useCallback(async (q: string, category: string) => {
     setIsLoadingList(true);
+    setContinuation(null);
     try {
       const params = new URLSearchParams();
       if (q) params.set("q", q);
       params.set("category", category);
       params.set("hl", "ja");
-      const resp = await fetch(`/api/youtube/search?${params.toString()}`);
+      const resp = await fetch(`${normalizedBaseUrl}/api/youtube/search?${params.toString()}`);
       if (!resp.ok) throw new Error("Failed to fetch YouTube search");
       const data = await resp.json();
       if (Array.isArray(data.videos) && data.videos.length > 0) {
         setVideos(data.videos);
+        setContinuation(typeof data.continuation === "string" && data.continuation ? data.continuation : null);
       } else {
         setVideos(FALLBACK_VIDEOS);
       }
@@ -129,7 +141,41 @@ export default function YouTubePlayerView({ url, onNavigate, onTitleChange }: Yo
     } finally {
       setIsLoadingList(false);
     }
-  }, []);
+  }, [normalizedBaseUrl]);
+
+  const handleLoadMoreVideos = useCallback(async () => {
+    if (!continuation || isLoadingMore) return;
+    setIsLoadingMore(true);
+    try {
+      const params = new URLSearchParams();
+      if (activeSearchTerm) params.set("q", activeSearchTerm);
+      params.set("category", activeCategory);
+      params.set("hl", "ja");
+      params.set("continuation", continuation);
+      const resp = await fetch(`${normalizedBaseUrl}/api/youtube/search?${params.toString()}`);
+      if (!resp.ok) throw new Error("Failed to load more videos");
+      const data = await resp.json();
+      const nextItems: VideoItem[] = Array.isArray(data.videos) ? data.videos : [];
+      if (nextItems.length > 0) {
+        setVideos((prev) => {
+          const seen = new Set(prev.map((v) => v.id));
+          const merged = [...prev];
+          for (const item of nextItems) {
+            if (item.id && !seen.has(item.id)) {
+              seen.add(item.id);
+              merged.push(item);
+            }
+          }
+          return merged;
+        });
+      }
+      setContinuation(typeof data.continuation === "string" && data.continuation ? data.continuation : null);
+    } catch {
+      // keep existing items on error
+    } finally {
+      setIsLoadingMore(false);
+    }
+  }, [continuation, isLoadingMore, activeSearchTerm, activeCategory, normalizedBaseUrl]);
 
   // 検索クエリまたはカテゴリ変更時に動画リストを取得
   useEffect(() => {
@@ -156,7 +202,7 @@ export default function YouTubePlayerView({ url, onNavigate, onTitleChange }: Yo
 
     const loadMeta = async () => {
       try {
-        const resp = await fetch(`/api/youtube/video?id=${encodeURIComponent(videoId)}`);
+        const resp = await fetch(`${normalizedBaseUrl}/api/youtube/video?id=${encodeURIComponent(videoId)}`);
         if (resp.ok && !cancelled) {
           const data = await resp.json();
           if (Array.isArray(data.relatedVideos) && data.relatedVideos.length > 0) {
@@ -205,7 +251,7 @@ export default function YouTubePlayerView({ url, onNavigate, onTitleChange }: Yo
     return () => {
       cancelled = true;
     };
-  }, [videoId]);
+  }, [videoId, normalizedBaseUrl]);
 
   const onTitleChangeRef = React.useRef(onTitleChange);
   onTitleChangeRef.current = onTitleChange;
@@ -499,39 +545,54 @@ export default function YouTubePlayerView({ url, onNavigate, onTitleChange }: Yo
               <span className="text-xs">YouTube から動画を読み込んでいます...</span>
             </div>
           ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-              {videos.map((video) => (
-                <button
-                  key={video.id}
-                  type="button"
-                  onClick={() => onNavigate(`https://www.youtube.com/watch?v=${video.id}`)}
-                  className="flex flex-col text-left bg-[#181818] hover:bg-[#222222] border border-white/5 hover:border-white/15 rounded-xl overflow-hidden transition-all group cursor-pointer"
-                >
-                  <div className="relative aspect-video w-full bg-black overflow-hidden">
-                    <img
-                      src={video.thumbnail || `https://i.ytimg.com/vi/${video.id}/mqdefault.jpg`}
-                      alt={video.title}
-                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
-                      loading="lazy"
-                    />
-                    <span className="absolute bottom-2 right-2 bg-black/85 text-[11px] px-1.5 py-0.5 rounded text-white font-mono">
-                      {video.duration}
-                    </span>
-                  </div>
-                  <div className="p-3 flex flex-col gap-1">
-                    <h3 className="text-sm font-semibold text-gray-100 line-clamp-2 leading-snug group-hover:text-white">
-                      {video.title}
-                    </h3>
-                    <p className="text-xs text-gray-400 truncate mt-0.5">{video.author}</p>
-                    {(video.views || video.published) && (
-                      <p className="text-[11px] text-gray-500 truncate">
-                        {[video.views, video.published].filter(Boolean).join(" • ")}
-                      </p>
-                    )}
-                  </div>
-                </button>
-              ))}
-            </div>
+            <>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+                {videos.map((video) => (
+                  <button
+                    key={video.id}
+                    type="button"
+                    onClick={() => onNavigate(`https://www.youtube.com/watch?v=${video.id}`)}
+                    className="flex flex-col text-left bg-[#181818] hover:bg-[#222222] border border-white/5 hover:border-white/15 rounded-xl overflow-hidden transition-all group cursor-pointer"
+                  >
+                    <div className="relative aspect-video w-full bg-black overflow-hidden">
+                      <img
+                        src={video.thumbnail || `https://i.ytimg.com/vi/${video.id}/mqdefault.jpg`}
+                        alt={video.title}
+                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                        loading="lazy"
+                      />
+                      <span className="absolute bottom-2 right-2 bg-black/85 text-[11px] px-1.5 py-0.5 rounded text-white font-mono">
+                        {video.duration}
+                      </span>
+                    </div>
+                    <div className="p-3 flex flex-col gap-1">
+                      <h3 className="text-sm font-semibold text-gray-100 line-clamp-2 leading-snug group-hover:text-white">
+                        {video.title}
+                      </h3>
+                      <p className="text-xs text-gray-400 truncate mt-0.5">{video.author}</p>
+                      {(video.views || video.published) && (
+                        <p className="text-[11px] text-gray-500 truncate">
+                          {[video.views, video.published].filter(Boolean).join(" • ")}
+                        </p>
+                      )}
+                    </div>
+                  </button>
+                ))}
+              </div>
+              {continuation && (
+                <div className="flex justify-center pt-2 pb-4">
+                  <button
+                    type="button"
+                    onClick={handleLoadMoreVideos}
+                    disabled={isLoadingMore}
+                    className="px-7 py-2.5 rounded-full bg-[#272727] hover:bg-[#3a3a3a] border border-white/10 text-sm font-medium text-gray-100 flex items-center gap-2 transition-colors disabled:opacity-60 cursor-pointer"
+                  >
+                    {isLoadingMore && <Loader2 size={15} className="animate-spin" />}
+                    {isLoadingMore ? "読み込み中..." : "もっと表示"}
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </div>
       )}
