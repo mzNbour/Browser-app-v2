@@ -12,6 +12,14 @@ import YouTubePlayerView from "./components/YouTubePlayerView";
 import { DEFAULT_FAVORITES } from "./utils/favorites";
 import { extractCleanUrl, buildSearchUrl, COMMON_SITES, deriveTitleFromUrl } from "./utils/urlHelper";
 
+const DEFAULT_WORKER_PROXY_URL = "https://shrill-union-5557.mozunbu0123.workers.dev";
+
+function isLocalBackendHost(): boolean {
+  if (typeof window === "undefined") return true;
+  const host = window.location.hostname;
+  return host === "localhost" || host === "127.0.0.1" || host.endsWith(".run.app");
+}
+
 export default function App() {
   const [tabs, setTabs] = useState<TabState[]>([]);
   const [activeTabId, setActiveTabId] = useState<string>("");
@@ -75,6 +83,7 @@ export default function App() {
 
   // カスタマイズ設定
   const [settings, setSettings] = useState<AppSettings>(() => {
+    const defaultProxy = isLocalBackendHost() ? "" : DEFAULT_WORKER_PROXY_URL;
     const saved = localStorage.getItem("browser-settings-v2") || localStorage.getItem("browser-settings");
     if (saved) {
       try {
@@ -85,7 +94,7 @@ export default function App() {
           lang: parsed.lang || "ja",
           browserDesign: parsed.browserDesign === "chrome" ? "chrome" : "firefox",
           showBookmarksBar: parsed.showBookmarksBar !== false,
-          customProxyUrl: parsed.customProxyUrl || "",
+          customProxyUrl: parsed.customProxyUrl || defaultProxy,
           searchEngine: parsed.searchEngine || "google",
         };
       } catch (e) {
@@ -98,7 +107,7 @@ export default function App() {
       lang: "ja",
       browserDesign: "firefox",
       showBookmarksBar: true,
-      customProxyUrl: "",
+      customProxyUrl: defaultProxy,
       searchEngine: "google",
     };
   });
@@ -373,7 +382,12 @@ export default function App() {
       return `${baseUrl}/proxy?url=${encodeURIComponent(cleanUrl)}`;
     }
 
-    // 3. 内蔵リバースプロキシ (/api/proxy) を経由して X-Frame-Options / CSP 制限を解除
+    // 3. GitHub Pages 等の静的ホスティング環境では組み込みの Cloudflare Workers プロキシを使用
+    if (!isLocalBackendHost()) {
+      return `${DEFAULT_WORKER_PROXY_URL}/proxy?url=${encodeURIComponent(cleanUrl)}`;
+    }
+
+    // 4. 内蔵リバースプロキシ (/api/proxy) を経由して X-Frame-Options / CSP 制限を解除
     // これにより DuckDuckGo, Bing, Yahoo, Google, Wikipedia等のあらゆる検索エンジンとWebサイトが
     // 白画面化や接続拒否、外部強制転送を起こすことなくiframe内で正常に表示されます
     return `/api/proxy?url=${encodeURIComponent(cleanUrl)}`;

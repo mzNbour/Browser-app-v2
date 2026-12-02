@@ -6,7 +6,7 @@
 // （GitHub Pagesにホスティングする場合は、Cloudflare Workerのデプロイ先URLに置き換えてください）
 const WORKER_API_BASE = window.location.origin.includes("localhost") || window.location.origin.includes("3000") || window.location.origin.includes("run.app")
   ? "/api" // ローカル開発またはAI Studio上でのAPIパス
-  : "https://web-browser.mozunbu0123.workers.dev"; // ←本番WorkerのURLを入力
+  : "https://shrill-union-5557.mozunbu0123.workers.dev"; // ←本番WorkerのURLを入力
 
 // タブデータを保持する状態
 let tabs = [];

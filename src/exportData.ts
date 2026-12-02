@@ -549,7 +549,7 @@ body {
 
 const WORKER_API_BASE = window.location.origin.includes("localhost") || window.location.origin.includes("3000") || window.location.origin.includes("run.app")
   ? "/api" // ローカル開発またはAI Studio上でのAPIパス
-  : "https://web-browser.mozunbu0123.workers.dev"; // ←本番WorkerのURLを入力
+  : "https://shrill-union-5557.mozunbu0123.workers.dev"; // ←本番WorkerのURLを入力
 
 let tabs = [];
 let activeTabId = null;

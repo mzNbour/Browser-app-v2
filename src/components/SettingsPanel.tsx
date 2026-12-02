@@ -107,9 +107,9 @@ export default function SettingsPanel({
       : "Choose your preferred search engine for queries and address bar inputs.",
     proxySetting: isJa ? "バイパスプロキシ (Proxy Worker URL)" : "Bypass Proxy (Worker URL)",
     proxyDesc: isJa
-      ? "Cloudflare Workers等のプロキシURL（例: https://web-browser.username.workers.dev）を設定すると、外部拒否サイトも解除して読み込みます。未設定時は内蔵プロキシを使用します。"
+      ? "Cloudflare Workers等のプロキシURL（例: https://shrill-union-5557.mozunbu0123.workers.dev）を設定すると、外部拒否サイトも解除して読み込みます。未設定時は内蔵プロキシを使用します。"
       : "Specify your Cloudflare Worker proxy URL. If left empty, internal proxy (/api/proxy) is used.",
-    proxyPlaceholder: "https://web-browser.username.workers.dev",
+    proxyPlaceholder: "https://shrill-union-5557.mozunbu0123.workers.dev",
     close: isJa ? "完了して閉じる" : "Save and Close",
   };
 
