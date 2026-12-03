@@ -26,6 +26,7 @@ import { extractYoutubeId, extractYoutubeSearchQuery, isYoutubeShortsUrl } from 
 interface YouTubePlayerViewProps {
   url: string;
   apiBaseUrl?: string;
+  fallbackApiBaseUrl?: string;
   onNavigate: (newUrl: string) => void;
   onTitleChange?: (title: string) => void;
 }
@@ -91,6 +92,7 @@ function getVideoUrl(v: VideoItem): string {
 export default function YouTubePlayerView({
   url,
   apiBaseUrl = "",
+  fallbackApiBaseUrl = "",
   onNavigate,
   onTitleChange,
 }: YouTubePlayerViewProps) {
@@ -113,7 +115,10 @@ export default function YouTubePlayerView({
   const [isLoadingList, setIsLoadingList] = useState(false);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
 
-  const [embedMode, setEmbedMode] = useState<"standard" | "nocookie">("standard");
+  const [playerMode, setPlayerMode] = useState<"adblock" | "nocookie">("adblock");
+  const [streamStatus, setStreamStatus] = useState<"loading" | "ready" | "fallback">("loading");
+  const [streamUrl, setStreamUrl] = useState<string | null>(null);
+  const [streamQuality, setStreamQuality] = useState<string>("");
   const [reloadNonce, setReloadNonce] = useState(0);
 
   // URL変化の同期
@@ -147,6 +152,63 @@ export default function YouTubePlayerView({
   }, [videoId, url, videos, relatedVideos]);
 
   const normalizedBaseUrl = apiBaseUrl ? apiBaseUrl.trim().replace(/\/+$/, "") : "";
+  const normalizedFallbackUrl = fallbackApiBaseUrl ? fallbackApiBaseUrl.trim().replace(/\/+$/, "") : "";
+
+  // 広告なしダイレクトストリームを取得（失敗時はプライバシー強化埋め込みに自動フォールバック）
+  useEffect(() => {
+    if (!videoId || playerMode !== "adblock") {
+      setStreamUrl(null);
+      setStreamQuality("");
+      setStreamStatus("fallback");
+      return;
+    }
+
+    let cancelled = false;
+    setStreamStatus("loading");
+    setStreamUrl(null);
+    setStreamQuality("");
+
+    const resolveStream = async () => {
+      const candidates = [normalizedBaseUrl];
+      if (normalizedFallbackUrl && normalizedFallbackUrl !== normalizedBaseUrl) {
+        candidates.push(normalizedFallbackUrl);
+      }
+
+      for (const base of candidates) {
+        try {
+          const resp = await fetch(`${base}/api/youtube/streams?id=${encodeURIComponent(videoId)}`);
+          if (!resp.ok) continue;
+          const data = await resp.json();
+          if (cancelled) return;
+
+          if (data?.ok && Array.isArray(data.progressive) && data.progressive.length > 0) {
+            const best = data.progressive[0];
+            setStreamUrl(`${base}/api/youtube/stream?u=${encodeURIComponent(best.url)}`);
+            setStreamQuality(best.quality || "MP4");
+            setStreamStatus("ready");
+            return;
+          }
+          if (data?.ok && typeof data.hlsManifestUrl === "string" && data.hlsManifestUrl) {
+            setStreamUrl(data.hlsManifestUrl);
+            setStreamQuality("LIVE");
+            setStreamStatus("ready");
+            return;
+          }
+        } catch {
+          // try next candidate
+        }
+      }
+
+      if (!cancelled) {
+        setStreamStatus("fallback");
+      }
+    };
+
+    resolveStream();
+    return () => {
+      cancelled = true;
+    };
+  }, [videoId, playerMode, reloadNonce, normalizedBaseUrl, normalizedFallbackUrl]);
 
   // 検索 / カテゴリ一覧を取得
   const fetchVideos = useCallback(async (q: string, category: string) => {
@@ -331,12 +393,13 @@ export default function YouTubePlayerView({
     onNavigate("https://www.youtube.com");
   };
 
-  const embedDomain = embedMode === "nocookie" ? "https://www.youtube-nocookie.com" : "https://www.youtube.com";
   const embedSrc = videoId
     ? isShortVideo
-      ? `${embedDomain}/embed/${videoId}?autoplay=1&rel=0&modestbranding=1&playsinline=1&loop=1&playlist=${videoId}`
-      : `${embedDomain}/embed/${videoId}?autoplay=1&rel=0&modestbranding=1&playsinline=1`
+      ? `https://www.youtube-nocookie.com/embed/${videoId}?autoplay=1&rel=0&modestbranding=1&iv_load_policy=3&playsinline=1&loop=1&playlist=${videoId}`
+      : `https://www.youtube-nocookie.com/embed/${videoId}?autoplay=1&rel=0&modestbranding=1&iv_load_policy=3&playsinline=1`
     : "";
+  const isDirectAdFreeReady = playerMode === "adblock" && streamStatus === "ready" && Boolean(streamUrl);
+  const isDirectAdFreeLoading = playerMode === "adblock" && streamStatus === "loading";
 
   const sidebarList = videoId && relatedVideos.length > 0 && !activeSearchTerm ? relatedVideos : videos;
 
@@ -450,8 +513,56 @@ export default function YouTubePlayerView({
                 </div>
 
                 <div className="relative w-full max-w-[360px] aspect-[9/16] max-h-[72vh] bg-black rounded-2xl overflow-hidden border border-white/15 shadow-[0_20px_50px_rgba(0,0,0,0.75)]">
+                  {isDirectAdFreeLoading ? (
+                    <div className="w-full h-full flex flex-col items-center justify-center gap-3 text-gray-400">
+                      <Loader2 size={28} className="animate-spin text-emerald-400" />
+                      <span className="text-xs">広告なしプレイヤーを準備中...</span>
+                    </div>
+                  ) : isDirectAdFreeReady && streamUrl ? (
+                    <video
+                      key={`${videoId}-direct-${reloadNonce}-short`}
+                      src={streamUrl}
+                      controls
+                      autoPlay
+                      playsInline
+                      loop
+                      onError={() => setStreamStatus("fallback")}
+                      className="w-full h-full object-contain bg-black"
+                    />
+                  ) : (
+                    <iframe
+                      key={`${videoId}-${playerMode}-${streamStatus}-${reloadNonce}-short`}
+                      src={embedSrc}
+                      title={videoTitle}
+                      className="w-full h-full border-0"
+                      referrerPolicy="strict-origin-when-cross-origin"
+                      allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                      allowFullScreen
+                    />
+                  )}
+                </div>
+              </div>
+            ) : (
+              /* ===== 通常動画（横型 16:9）プレイヤー ===== */
+              <div className="relative aspect-video w-full bg-black rounded-xl overflow-hidden border border-white/10 shadow-2xl">
+                {isDirectAdFreeLoading ? (
+                  <div className="w-full h-full flex flex-col items-center justify-center gap-3 text-gray-400">
+                    <Loader2 size={32} className="animate-spin text-emerald-400" />
+                    <span className="text-xs">広告なしプレイヤーを準備中...</span>
+                  </div>
+                ) : isDirectAdFreeReady && streamUrl ? (
+                  <video
+                    key={`${videoId}-direct-${reloadNonce}`}
+                    src={streamUrl}
+                    controls
+                    autoPlay
+                    playsInline
+                    onError={() => setStreamStatus("fallback")}
+                    className="w-full h-full object-contain bg-black"
+                  />
+                ) : (
                   <iframe
-                    key={`${videoId}-${embedMode}-${reloadNonce}-short`}
+                    key={`${videoId}-${playerMode}-${streamStatus}-${reloadNonce}`}
                     src={embedSrc}
                     title={videoTitle}
                     className="w-full h-full border-0"
@@ -459,20 +570,7 @@ export default function YouTubePlayerView({
                     allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
                     allowFullScreen
                   />
-                </div>
-              </div>
-            ) : (
-              /* ===== 通常動画（横型 16:9）プレイヤー ===== */
-              <div className="relative aspect-video w-full bg-black rounded-xl overflow-hidden border border-white/10 shadow-2xl">
-                <iframe
-                  key={`${videoId}-${embedMode}-${reloadNonce}`}
-                  src={embedSrc}
-                  title={videoTitle}
-                  className="w-full h-full border-0"
-                  referrerPolicy="strict-origin-when-cross-origin"
-                  allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
-                  allowFullScreen
-                />
+                )}
               </div>
             )}
 
@@ -482,7 +580,7 @@ export default function YouTubePlayerView({
                 <div>
                   <div className="font-semibold">再生に関する注意: {playabilityWarning}</div>
                   <div className="text-amber-300/80 mt-0.5">
-                    再生できない場合は右下の「プライバシーモード切替」をお試しいただくか、関連動画から別の動画をお選びください。
+                    再生できない場合は右下の再生モード切替をお試しいただくか、関連動画から別の動画をお選びください。
                   </div>
                 </div>
               </div>
@@ -499,6 +597,12 @@ export default function YouTubePlayerView({
                         Shorts
                       </span>
                     )}
+                    {isDirectAdFreeReady && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 font-semibold text-[10px]">
+                        <ShieldCheck size={11} />
+                        広告なし再生 ({streamQuality})
+                      </span>
+                    )}
                     {videoAuthor && <span className="font-semibold text-gray-200">{videoAuthor}</span>}
                     {videoViews && <span>• {videoViews}</span>}
                   </div>
@@ -507,16 +611,16 @@ export default function YouTubePlayerView({
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
                   <button
                     type="button"
-                    onClick={() => setEmbedMode((m) => (m === "standard" ? "nocookie" : "standard"))}
+                    onClick={() => setPlayerMode((m) => (m === "adblock" ? "nocookie" : "adblock"))}
                     className={`text-xs px-3 py-1.5 rounded-full border flex items-center gap-1.5 transition-colors cursor-pointer ${
-                      embedMode === "nocookie"
+                      playerMode === "adblock"
                         ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-300"
                         : "bg-[#272727] border-white/10 text-gray-300 hover:bg-[#333]"
                     }`}
-                    title="再生エラーが出る場合にプレイヤーサーバーを切り替えます"
+                    title="広告なしダイレクト再生とプライバシー強化埋め込みプレイヤーを切り替えます"
                   >
                     <ShieldCheck size={13} />
-                    {embedMode === "nocookie" ? "プライバシーモードON" : "別サーバーで再生"}
+                    {playerMode === "adblock" ? "広告なしモードON" : "広告なし再生に戻す"}
                   </button>
                   <button
                     type="button"

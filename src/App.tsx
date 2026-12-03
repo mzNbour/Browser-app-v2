@@ -1226,6 +1226,11 @@ export default function App() {
                         (settings.customProxyUrl && settings.customProxyUrl.trim().replace(/\/+$/, "")) ||
                         (!isLocalBackendHost() ? DEFAULT_WORKER_PROXY_URL : "")
                       }
+                      fallbackApiBaseUrl={
+                        !settings.customProxyUrl?.trim() && isLocalBackendHost()
+                          ? DEFAULT_WORKER_PROXY_URL
+                          : undefined
+                      }
                       onNavigate={(newUrl) => handleNavigateForTab(t.id, newUrl)}
                       onTitleChange={(newTitle) => handleUpdateTabTitle(t.id, newTitle)}
                     />

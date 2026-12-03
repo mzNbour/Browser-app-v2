@@ -4,6 +4,8 @@
 
 const MODERN_CHROME_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const ANDROID_VR_UA =
+  "com.google.android.apps.youtube.vr.oculus/1.57.29 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -443,6 +445,101 @@ async function fetchYoutubeVideoInfo(id) {
       playabilityStatus: playability.status || "OK",
       reason: playability.reason || "",
       relatedVideos: relatedVideos.slice(0, 16),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchYoutubeStreams(id) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 9000);
+  try {
+    const resp = await fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
+      method: "POST",
+      signal: controller.signal,
+      headers: {
+        "Content-Type": "application/json",
+        "User-Agent": ANDROID_VR_UA,
+        "Accept-Language": "ja,en-US;q=0.8,en;q=0.6",
+      },
+      body: JSON.stringify({
+        videoId: id,
+        context: {
+          client: {
+            clientName: "ANDROID_VR",
+            clientVersion: "1.57.29",
+            androidSdkVersion: 32,
+            hl: "ja",
+            gl: "JP",
+          },
+        },
+        contentCheckOk: true,
+        racyCheckOk: true,
+      }),
+    });
+    const data = await resp.json();
+    const streamingData = data?.streamingData;
+    let status = data?.playabilityStatus?.status || "UNAVAILABLE";
+    let reason = data?.playabilityStatus?.reason || "";
+
+    const extractProgressive = (sd) => {
+      if (!sd || !Array.isArray(sd.formats)) return [];
+      return sd.formats
+        .filter((f) => f && typeof f.url === "string" && String(f.mimeType || "").includes("video/mp4"))
+        .map((f) => ({
+          itag: Number(f.itag || 0),
+          quality: String(f.qualityLabel || (f.height ? `${f.height}p` : "MP4")),
+          width: typeof f.width === "number" ? f.width : undefined,
+          height: typeof f.height === "number" ? f.height : undefined,
+          mimeType: String(f.mimeType || "video/mp4").split(";")[0],
+          url: String(f.url),
+        }))
+        .sort((a, b) => (b.height || 0) - (a.height || 0));
+    };
+
+    let progressive = extractProgressive(streamingData);
+    let hlsManifestUrl = typeof streamingData?.hlsManifestUrl === "string" ? streamingData.hlsManifestUrl : null;
+
+    if (progressive.length === 0 && !hlsManifestUrl) {
+      const watchResp = await fetch(`https://www.youtube.com/watch?v=${id}&hl=ja&gl=JP`, {
+        signal: controller.signal,
+        headers: {
+          "User-Agent": MODERN_CHROME_UA,
+          "Accept-Language": "ja,en-US;q=0.8,en;q=0.6",
+        },
+      });
+      const html = await watchResp.text();
+      const playerResp = extractJsonAfterMarker(html, /var ytInitialPlayerResponse\s*=\s*\{/);
+      if (playerResp?.streamingData) {
+        progressive = extractProgressive(playerResp.streamingData);
+        hlsManifestUrl =
+          typeof playerResp.streamingData.hlsManifestUrl === "string"
+            ? playerResp.streamingData.hlsManifestUrl
+            : null;
+        if (progressive.length > 0 || hlsManifestUrl) {
+          status = playerResp?.playabilityStatus?.status || "OK";
+          reason = playerResp?.playabilityStatus?.reason || "";
+        }
+      }
+    }
+
+    return {
+      ok: progressive.length > 0 || Boolean(hlsManifestUrl),
+      id,
+      status,
+      reason,
+      progressive,
+      hlsManifestUrl,
+    };
+  } catch {
+    return {
+      ok: false,
+      id,
+      status: "ERROR",
+      reason: "Failed to fetch ad-free stream",
+      progressive: [],
+      hlsManifestUrl: null,
     };
   } finally {
     clearTimeout(timer);
@@ -2449,6 +2546,72 @@ export default {
       }
     }
 
+    // YouTube Ad-Free Streams API
+    if (url.pathname === "/api/youtube/streams" || url.pathname === "/youtube/streams") {
+      const id = (url.searchParams.get("id") || "").trim();
+      if (!/^[a-zA-Z0-9_-]{11}$/.test(id)) {
+        return new Response(JSON.stringify({ ok: false, error: "Invalid video ID" }), {
+          status: 400,
+          headers: { "Content-Type": "application/json; charset=utf-8", ...CORS_HEADERS },
+        });
+      }
+      const result = await fetchYoutubeStreams(id);
+      return new Response(JSON.stringify(result), {
+        headers: { "Content-Type": "application/json; charset=utf-8", ...CORS_HEADERS },
+      });
+    }
+
+    // YouTube Ad-Free Stream Proxy (Range streaming)
+    if (url.pathname === "/api/youtube/stream" || url.pathname === "/youtube/stream") {
+      const rawUrl = (url.searchParams.get("u") || "").trim();
+      if (!rawUrl) {
+        return new Response("Missing stream URL", { status: 400, headers: CORS_HEADERS });
+      }
+      let parsed;
+      try {
+        parsed = new URL(rawUrl);
+      } catch {
+        return new Response("Invalid stream URL", { status: 400, headers: CORS_HEADERS });
+      }
+      const host = parsed.hostname.toLowerCase();
+      const isAllowed =
+        parsed.protocol === "https:" &&
+        (/(^|\.)googlevideo\.com$/i.test(host) || /(^|\.)youtube\.com$/i.test(host));
+      if (!isAllowed) {
+        return new Response("Forbidden stream host", { status: 403, headers: CORS_HEADERS });
+      }
+
+      try {
+        const reqHeaders = {
+          "User-Agent": ANDROID_VR_UA,
+        };
+        const range = request.headers.get("Range");
+        if (range) reqHeaders["Range"] = range;
+
+        const upstream = await fetch(parsed.toString(), {
+          method: request.method === "HEAD" ? "HEAD" : "GET",
+          headers: reqHeaders,
+        });
+
+        const outHeaders = new Headers(CORS_HEADERS);
+        const ct = upstream.headers.get("content-type");
+        if (ct) outHeaders.set("Content-Type", ct);
+        const cl = upstream.headers.get("content-length");
+        if (cl) outHeaders.set("Content-Length", cl);
+        const cr = upstream.headers.get("content-range");
+        if (cr) outHeaders.set("Content-Range", cr);
+        outHeaders.set("Accept-Ranges", upstream.headers.get("accept-ranges") || "bytes");
+        outHeaders.set("Cache-Control", "public, max-age=1800");
+
+        return new Response(request.method === "HEAD" ? null : upstream.body, {
+          status: upstream.status,
+          headers: outHeaders,
+        });
+      } catch {
+        return new Response("Stream proxy error", { status: 502, headers: CORS_HEADERS });
+      }
+    }
+
     // Main reverse proxy endpoint
     if (url.pathname === "/proxy" || url.pathname === "/") {
       const targetUrl = url.searchParams.get("url");
@@ -2475,11 +2638,11 @@ export default {
         const parsedTarget = new URL(formattedUrl);
         const isGoogleMainHost = /^(www\.)?google\.[a-z.]+$/i.test(parsedTarget.hostname);
 
-        // YouTube watch/short links -> embed
+        // YouTube watch/short links -> privacy-enhanced embed
         if (/youtube\.com\/watch/i.test(formattedUrl) || /youtu\.be\//i.test(formattedUrl)) {
           const ytMatch = formattedUrl.match(/(?:youtube\.com\/(?:[^/]+\/.+\/|(?:v|e(?:mbed)?)\/|.*[?&]v=)|youtu\.be\/)([^"&?/\s]{11})/i);
           if (ytMatch && ytMatch[1]) {
-            return Response.redirect("https://www.youtube.com/embed/" + ytMatch[1] + "?autoplay=1&enablejsapi=1", 302);
+            return Response.redirect("https://www.youtube-nocookie.com/embed/" + ytMatch[1] + "?autoplay=1&rel=0&iv_load_policy=3&enablejsapi=1", 302);
           }
         }
 

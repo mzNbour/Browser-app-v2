@@ -1,6 +1,7 @@
 import express from "express";
 import http from "http";
 import path from "path";
+import { Readable } from "stream";
 import { createServer as createViteServer } from "vite";
 import dotenv from "dotenv";
 import { GoogleGenAI, ThinkingLevel } from "@google/genai";
@@ -15,13 +16,16 @@ app.use(express.json());
 // CORSを有効化
 app.use((req, res, next) => {
   res.header("Access-Control-Allow-Origin", "*");
-  res.header("Access-Control-Allow-Headers", "Origin, X-Requested-With, Content-Type, Accept");
+  res.header("Access-Control-Allow-Headers", "Origin, X-Requested-With, Content-Type, Accept, Range");
   res.header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.header("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges");
   next();
 });
 
 const MODERN_CHROME_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const ANDROID_VR_UA =
+  "com.google.android.apps.youtube.vr.oculus/1.57.29 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
 
 function escapeHtml(str: string): string {
   return String(str || "")
@@ -437,6 +441,197 @@ app.get("/api/youtube/video", async (req, res) => {
   } catch (err) {
     console.error("YouTube video info error:", err);
     res.status(500).json({ error: "Failed to load video info" });
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
+interface YoutubeStreamFormat {
+  itag: number;
+  quality: string;
+  width?: number;
+  height?: number;
+  mimeType: string;
+  url: string;
+}
+
+async function fetchYoutubeStreams(id: string) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 9000);
+  try {
+    const resp = await fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
+      method: "POST",
+      signal: controller.signal,
+      headers: {
+        "Content-Type": "application/json",
+        "User-Agent": ANDROID_VR_UA,
+        "Accept-Language": "ja,en-US;q=0.8,en;q=0.6",
+      },
+      body: JSON.stringify({
+        videoId: id,
+        context: {
+          client: {
+            clientName: "ANDROID_VR",
+            clientVersion: "1.57.29",
+            androidSdkVersion: 32,
+            hl: "ja",
+            gl: "JP",
+          },
+        },
+        contentCheckOk: true,
+        racyCheckOk: true,
+      }),
+    });
+    const data: any = await resp.json();
+    let streamingData = data?.streamingData;
+    let status = data?.playabilityStatus?.status || "UNAVAILABLE";
+    let reason = data?.playabilityStatus?.reason || "";
+
+    const extractProgressive = (sd: any): YoutubeStreamFormat[] => {
+      if (!sd || !Array.isArray(sd.formats)) return [];
+      return sd.formats
+        .filter((f: any) => f && typeof f.url === "string" && String(f.mimeType || "").includes("video/mp4"))
+        .map((f: any) => ({
+          itag: Number(f.itag || 0),
+          quality: String(f.qualityLabel || (f.height ? `${f.height}p` : "MP4")),
+          width: typeof f.width === "number" ? f.width : undefined,
+          height: typeof f.height === "number" ? f.height : undefined,
+          mimeType: String(f.mimeType || "video/mp4").split(";")[0],
+          url: String(f.url),
+        }))
+        .sort((a: YoutubeStreamFormat, b: YoutubeStreamFormat) => (b.height || 0) - (a.height || 0));
+    };
+
+    let progressive = extractProgressive(streamingData);
+    let hlsManifestUrl = typeof streamingData?.hlsManifestUrl === "string" ? streamingData.hlsManifestUrl : null;
+
+    // Fallback to watch page ytInitialPlayerResponse if ANDROID_VR had no progressive stream
+    if (progressive.length === 0 && !hlsManifestUrl) {
+      const watchResp = await fetch(`https://www.youtube.com/watch?v=${id}&hl=ja&gl=JP`, {
+        signal: controller.signal,
+        headers: {
+          "User-Agent": MODERN_CHROME_UA,
+          "Accept-Language": "ja,en-US;q=0.8,en;q=0.6",
+        },
+      });
+      const html = await watchResp.text();
+      const playerResp = extractJsonAfterMarker(html, /var ytInitialPlayerResponse\s*=\s*\{/);
+      if (playerResp?.streamingData) {
+        progressive = extractProgressive(playerResp.streamingData);
+        hlsManifestUrl =
+          typeof playerResp.streamingData.hlsManifestUrl === "string"
+            ? playerResp.streamingData.hlsManifestUrl
+            : null;
+        if (progressive.length > 0 || hlsManifestUrl) {
+          status = playerResp?.playabilityStatus?.status || "OK";
+          reason = playerResp?.playabilityStatus?.reason || "";
+        }
+      }
+    }
+
+    return {
+      ok: progressive.length > 0 || Boolean(hlsManifestUrl),
+      id,
+      status,
+      reason,
+      progressive,
+      hlsManifestUrl,
+    };
+  } catch {
+    return {
+      ok: false,
+      id,
+      status: "ERROR",
+      reason: "Failed to fetch ad-free stream",
+      progressive: [] as YoutubeStreamFormat[],
+      hlsManifestUrl: null as string | null,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+app.get("/api/youtube/streams", async (req, res) => {
+  const id = ((req.query.id as string) || "").trim();
+  if (!/^[a-zA-Z0-9_-]{11}$/.test(id)) {
+    return res.status(400).json({ ok: false, error: "Invalid video ID" });
+  }
+  const result = await fetchYoutubeStreams(id);
+  res.json(result);
+});
+
+app.options("/api/youtube/stream", (_req, res) => {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Range, Content-Type, Accept");
+  res.setHeader("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges");
+  res.status(204).end();
+});
+
+app.get("/api/youtube/stream", async (req, res) => {
+  const rawUrl = ((req.query.u as string) || "").trim();
+  if (!rawUrl) {
+    return res.status(400).send("Missing stream URL");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return res.status(400).send("Invalid stream URL");
+  }
+  const host = parsed.hostname.toLowerCase();
+  const isAllowed =
+    parsed.protocol === "https:" &&
+    (/(^|\.)googlevideo\.com$/i.test(host) || /(^|\.)youtube\.com$/i.test(host));
+  if (!isAllowed) {
+    return res.status(403).send("Forbidden stream host");
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 30000);
+  req.on("close", () => controller.abort());
+
+  try {
+    const reqHeaders: Record<string, string> = {
+      "User-Agent": ANDROID_VR_UA,
+    };
+    if (typeof req.headers.range === "string" && req.headers.range) {
+      reqHeaders.Range = req.headers.range;
+    }
+
+    const upstream = await fetch(parsed.toString(), {
+      signal: controller.signal,
+      headers: reqHeaders,
+    });
+
+    res.status(upstream.status);
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges");
+    const contentType = upstream.headers.get("content-type");
+    if (contentType) res.setHeader("Content-Type", contentType);
+    const contentLength = upstream.headers.get("content-length");
+    if (contentLength) res.setHeader("Content-Length", contentLength);
+    const contentRange = upstream.headers.get("content-range");
+    if (contentRange) res.setHeader("Content-Range", contentRange);
+    res.setHeader("Accept-Ranges", upstream.headers.get("accept-ranges") || "bytes");
+    res.setHeader("Cache-Control", "public, max-age=1800");
+
+    if (upstream.body) {
+      const nodeStream = Readable.fromWeb(upstream.body as any);
+      nodeStream.on("error", () => {
+        if (!res.writableEnded) res.end();
+      });
+      req.on("close", () => nodeStream.destroy());
+      nodeStream.pipe(res);
+    } else {
+      res.end();
+    }
+  } catch {
+    if (!res.headersSent) {
+      res.status(502).send("Stream proxy error");
+    } else if (!res.writableEnded) {
+      res.end();
+    }
   } finally {
     clearTimeout(timer);
   }
