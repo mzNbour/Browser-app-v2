@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from "react";
+import React, { useEffect, useState, useCallback, useMemo } from "react";
 import {
   Play,
   RotateCcw,
@@ -17,8 +17,11 @@ import {
   Loader2,
   ChevronDown,
   ChevronUp,
+  ChevronLeft,
+  ChevronRight,
+  Smartphone,
 } from "lucide-react";
-import { extractYoutubeId, extractYoutubeSearchQuery } from "../utils/youtube";
+import { extractYoutubeId, extractYoutubeSearchQuery, isYoutubeShortsUrl } from "../utils/youtube";
 
 interface YouTubePlayerViewProps {
   url: string;
@@ -35,6 +38,7 @@ interface VideoItem {
   views?: string;
   published?: string;
   thumbnail?: string;
+  isShort?: boolean;
 }
 
 // ネットワーク障害時のフォールバック用（実在確認済みIDのみ）
@@ -74,6 +78,16 @@ const CATEGORIES = [
   { id: "relax", label: "作業用BGM", icon: Coffee },
 ];
 
+function isItemShort(v: VideoItem): boolean {
+  return Boolean(v.isShort || v.duration === "Shorts");
+}
+
+function getVideoUrl(v: VideoItem): string {
+  return isItemShort(v)
+    ? `https://www.youtube.com/shorts/${v.id}`
+    : `https://www.youtube.com/watch?v=${v.id}`;
+}
+
 export default function YouTubePlayerView({
   url,
   apiBaseUrl = "",
@@ -81,6 +95,7 @@ export default function YouTubePlayerView({
   onTitleChange,
 }: YouTubePlayerViewProps) {
   const [videoId, setVideoId] = useState<string | null>(() => extractYoutubeId(url));
+  const [isShortVideo, setIsShortVideo] = useState<boolean>(() => isYoutubeShortsUrl(url));
   const [searchQuery, setSearchQuery] = useState<string>(() => extractYoutubeSearchQuery(url) || "");
   const [activeSearchTerm, setActiveSearchTerm] = useState<string>(() => extractYoutubeSearchQuery(url) || "");
   const [activeCategory, setActiveCategory] = useState<string>("all");
@@ -105,7 +120,9 @@ export default function YouTubePlayerView({
   useEffect(() => {
     const id = extractYoutubeId(url);
     const sq = extractYoutubeSearchQuery(url);
+    const urlIsShort = isYoutubeShortsUrl(url);
     setVideoId(id);
+    setIsShortVideo(urlIsShort);
     setPlayabilityWarning(null);
     setShowFullDesc(false);
     if (sq !== null) {
@@ -115,6 +132,19 @@ export default function YouTubePlayerView({
       setActiveSearchTerm("");
     }
   }, [url]);
+
+  // 既知リストにショート情報があれば即座に反映
+  useEffect(() => {
+    if (!videoId) return;
+    if (isYoutubeShortsUrl(url)) {
+      setIsShortVideo(true);
+      return;
+    }
+    const matched = [...videos, ...relatedVideos].find((v) => v.id === videoId);
+    if (matched && isItemShort(matched)) {
+      setIsShortVideo(true);
+    }
+  }, [videoId, url, videos, relatedVideos]);
 
   const normalizedBaseUrl = apiBaseUrl ? apiBaseUrl.trim().replace(/\/+$/, "") : "";
 
@@ -182,7 +212,7 @@ export default function YouTubePlayerView({
     fetchVideos(activeSearchTerm, activeCategory);
   }, [activeSearchTerm, activeCategory, fetchVideos]);
 
-  // 再生中の動画メタデータと関連動画を取得
+  // 再生中の動画メタデータと関連動画・ショート判定を取得
   useEffect(() => {
     if (!videoId) {
       setVideoTitle("YouTube");
@@ -205,6 +235,9 @@ export default function YouTubePlayerView({
         const resp = await fetch(`${normalizedBaseUrl}/api/youtube/video?id=${encodeURIComponent(videoId)}`);
         if (resp.ok && !cancelled) {
           const data = await resp.json();
+          if (typeof data.isShort === "boolean") {
+            setIsShortVideo((prev) => prev || data.isShort);
+          }
           if (Array.isArray(data.relatedVideos) && data.relatedVideos.length > 0) {
             setRelatedVideos(data.relatedVideos);
           }
@@ -260,14 +293,14 @@ export default function YouTubePlayerView({
     if (!onTitleChangeRef.current) return;
     if (videoId) {
       if (videoTitle && videoTitle !== "読み込み中...") {
-        onTitleChangeRef.current(`${videoTitle} - YouTube`);
+        onTitleChangeRef.current(`${videoTitle} - ${isShortVideo ? "YouTube Shorts" : "YouTube"}`);
       }
     } else if (activeSearchTerm) {
       onTitleChangeRef.current(`${activeSearchTerm} - YouTube`);
     } else {
       onTitleChangeRef.current("YouTube");
     }
-  }, [videoId, videoTitle, activeSearchTerm]);
+  }, [videoId, videoTitle, activeSearchTerm, isShortVideo]);
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -276,7 +309,11 @@ export default function YouTubePlayerView({
 
     const extractedId = extractYoutubeId(trimmed);
     if (extractedId) {
-      onNavigate(`https://www.youtube.com/watch?v=${extractedId}`);
+      if (isYoutubeShortsUrl(trimmed)) {
+        onNavigate(`https://www.youtube.com/shorts/${extractedId}`);
+      } else {
+        onNavigate(`https://www.youtube.com/watch?v=${extractedId}`);
+      }
       return;
     }
 
@@ -289,7 +326,6 @@ export default function YouTubePlayerView({
     setActiveSearchTerm("");
     setSearchQuery("");
     if (videoId) {
-      // 再生中ならサイドバーだけ更新する（再生を止めない）
       return;
     }
     onNavigate("https://www.youtube.com");
@@ -297,10 +333,37 @@ export default function YouTubePlayerView({
 
   const embedDomain = embedMode === "nocookie" ? "https://www.youtube-nocookie.com" : "https://www.youtube.com";
   const embedSrc = videoId
-    ? `${embedDomain}/embed/${videoId}?autoplay=1&rel=0&modestbranding=1&playsinline=1`
+    ? isShortVideo
+      ? `${embedDomain}/embed/${videoId}?autoplay=1&rel=0&modestbranding=1&playsinline=1&loop=1&playlist=${videoId}`
+      : `${embedDomain}/embed/${videoId}?autoplay=1&rel=0&modestbranding=1&playsinline=1`
     : "";
 
   const sidebarList = videoId && relatedVideos.length > 0 && !activeSearchTerm ? relatedVideos : videos;
+
+  const regularVideos = useMemo(() => videos.filter((v) => !isItemShort(v)), [videos]);
+  const shortVideos = useMemo(() => videos.filter((v) => isItemShort(v)), [videos]);
+
+  // ショート再生中の前後移動用リスト
+  const shortsNavPool = useMemo(() => {
+    const merged: VideoItem[] = [];
+    const seen = new Set<string>();
+    for (const item of [...videos, ...relatedVideos]) {
+      if (isItemShort(item) && !seen.has(item.id)) {
+        seen.add(item.id);
+        merged.push(item);
+      }
+    }
+    return merged;
+  }, [videos, relatedVideos]);
+
+  const currentShortIndex = videoId ? shortsNavPool.findIndex((s) => s.id === videoId) : -1;
+  const prevShort = currentShortIndex > 0 ? shortsNavPool[currentShortIndex - 1] : null;
+  const nextShort =
+    currentShortIndex >= 0 && currentShortIndex < shortsNavPool.length - 1
+      ? shortsNavPool[currentShortIndex + 1]
+      : currentShortIndex === -1 && shortsNavPool.length > 0
+      ? shortsNavPool[0]
+      : null;
 
   return (
     <div className="flex flex-col h-full bg-[#0f0f0f] text-gray-100 overflow-y-auto">
@@ -354,17 +417,64 @@ export default function YouTubePlayerView({
         <div className="p-4 md:p-6 flex-1 flex flex-col lg:flex-row gap-6 max-w-[1440px] mx-auto w-full">
           {/* 左側：プレイヤー＆動画情報 */}
           <div className="flex-1 flex flex-col gap-3 min-w-0">
-            <div className="relative aspect-video w-full bg-black rounded-xl overflow-hidden border border-white/10 shadow-2xl">
-              <iframe
-                key={`${videoId}-${embedMode}-${reloadNonce}`}
-                src={embedSrc}
-                title={videoTitle}
-                className="w-full h-full border-0"
-                referrerPolicy="strict-origin-when-cross-origin"
-                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
-                allowFullScreen
-              />
-            </div>
+            {isShortVideo ? (
+              /* ===== ショート動画（縦型 9:16）プレイヤー ===== */
+              <div className="relative bg-gradient-to-b from-[#1a1a1a] to-[#111111] border border-white/10 rounded-2xl p-4 sm:p-6 flex flex-col items-center justify-center gap-4 shadow-2xl">
+                <div className="w-full flex items-center justify-between max-w-[460px]">
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#ff0000] text-white text-xs font-bold tracking-wide shadow">
+                    <Smartphone size={13} />
+                    Shorts
+                  </span>
+                  {(prevShort || nextShort) && (
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={!prevShort}
+                        onClick={() => prevShort && onNavigate(getVideoUrl(prevShort))}
+                        className="w-8 h-8 rounded-full bg-[#272727] hover:bg-[#3a3a3a] disabled:opacity-35 border border-white/10 flex items-center justify-center text-gray-100 transition-colors cursor-pointer disabled:cursor-default"
+                        title="前のショート"
+                      >
+                        <ChevronLeft size={16} />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!nextShort}
+                        onClick={() => nextShort && onNavigate(getVideoUrl(nextShort))}
+                        className="w-8 h-8 rounded-full bg-[#272727] hover:bg-[#3a3a3a] disabled:opacity-35 border border-white/10 flex items-center justify-center text-gray-100 transition-colors cursor-pointer disabled:cursor-default"
+                        title="次のショート"
+                      >
+                        <ChevronRight size={16} />
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div className="relative w-full max-w-[360px] aspect-[9/16] max-h-[72vh] bg-black rounded-2xl overflow-hidden border border-white/15 shadow-[0_20px_50px_rgba(0,0,0,0.75)]">
+                  <iframe
+                    key={`${videoId}-${embedMode}-${reloadNonce}-short`}
+                    src={embedSrc}
+                    title={videoTitle}
+                    className="w-full h-full border-0"
+                    referrerPolicy="strict-origin-when-cross-origin"
+                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                    allowFullScreen
+                  />
+                </div>
+              </div>
+            ) : (
+              /* ===== 通常動画（横型 16:9）プレイヤー ===== */
+              <div className="relative aspect-video w-full bg-black rounded-xl overflow-hidden border border-white/10 shadow-2xl">
+                <iframe
+                  key={`${videoId}-${embedMode}-${reloadNonce}`}
+                  src={embedSrc}
+                  title={videoTitle}
+                  className="w-full h-full border-0"
+                  referrerPolicy="strict-origin-when-cross-origin"
+                  allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                  allowFullScreen
+                />
+              </div>
+            )}
 
             {playabilityWarning && (
               <div className="flex items-start gap-2.5 bg-amber-950/50 border border-amber-500/30 text-amber-200 rounded-xl px-4 py-3 text-xs">
@@ -384,6 +494,11 @@ export default function YouTubePlayerView({
                 <div className="min-w-0">
                   <h1 className="text-base md:text-lg font-bold text-white leading-snug">{videoTitle}</h1>
                   <div className="flex flex-wrap items-center gap-2 text-xs text-gray-400 mt-1.5">
+                    {isShortVideo && (
+                      <span className="px-1.5 py-0.5 rounded bg-[#ff0000]/20 border border-[#ff0000]/40 text-[#ff6b6b] font-semibold text-[10px]">
+                        Shorts
+                      </span>
+                    )}
                     {videoAuthor && <span className="font-semibold text-gray-200">{videoAuthor}</span>}
                     {videoViews && <span>• {videoViews}</span>}
                   </div>
@@ -458,33 +573,65 @@ export default function YouTubePlayerView({
             <div className="space-y-2.5">
               {sidebarList.map((video) => {
                 const isCurrent = video.id === videoId;
+                const short = isItemShort(video);
                 return (
                   <button
                     key={video.id}
                     type="button"
-                    onClick={() => onNavigate(`https://www.youtube.com/watch?v=${video.id}`)}
+                    onClick={() => onNavigate(getVideoUrl(video))}
                     className={`w-full flex gap-3 p-2 rounded-xl text-left border transition-all group cursor-pointer ${
                       isCurrent
                         ? "bg-red-500/10 border-red-500/30"
                         : "bg-[#181818] border-transparent hover:bg-[#242424] hover:border-white/10"
                     }`}
                   >
-                    <div className="relative w-36 h-20 rounded-lg bg-black shrink-0 overflow-hidden">
-                      <img
-                        src={video.thumbnail || `https://i.ytimg.com/vi/${video.id}/mqdefault.jpg`}
-                        alt=""
-                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
-                        loading="lazy"
-                      />
-                      <span className="absolute bottom-1 right-1 bg-black/80 text-[10px] px-1.5 py-0.5 rounded text-white font-mono">
-                        {video.duration}
-                      </span>
-                      {isCurrent && (
-                        <div className="absolute inset-0 bg-black/50 flex items-center justify-center text-[#ff4e4e]">
-                          <Play size={18} fill="currentColor" />
+                    {short ? (
+                      <div className="relative w-36 h-24 rounded-lg bg-[#0a0a0a] shrink-0 overflow-hidden flex items-center justify-center">
+                        <div className="h-full aspect-[9/16] bg-black overflow-hidden relative">
+                          <img
+                            src={video.thumbnail || `https://i.ytimg.com/vi/${video.id}/oardefault.jpg`}
+                            alt=""
+                            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                            loading="lazy"
+                            onError={(e) => {
+                              const img = e.currentTarget;
+                              if (!img.dataset.fb1) {
+                                img.dataset.fb1 = "1";
+                                img.src = `https://i.ytimg.com/vi/${video.id}/frame0.jpg`;
+                              } else if (!img.dataset.fb2) {
+                                img.dataset.fb2 = "1";
+                                img.src = `https://i.ytimg.com/vi/${video.id}/hqdefault.jpg`;
+                              }
+                            }}
+                          />
                         </div>
-                      )}
-                    </div>
+                        <span className="absolute bottom-1 right-1 bg-[#ff0000] text-[10px] px-1.5 py-0.5 rounded text-white font-semibold">
+                          Shorts
+                        </span>
+                        {isCurrent && (
+                          <div className="absolute inset-0 bg-black/50 flex items-center justify-center text-[#ff4e4e]">
+                            <Play size={18} fill="currentColor" />
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="relative w-36 h-20 rounded-lg bg-black shrink-0 overflow-hidden">
+                        <img
+                          src={video.thumbnail || `https://i.ytimg.com/vi/${video.id}/mqdefault.jpg`}
+                          alt=""
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                          loading="lazy"
+                        />
+                        <span className="absolute bottom-1 right-1 bg-black/80 text-[10px] px-1.5 py-0.5 rounded text-white font-mono">
+                          {video.duration}
+                        </span>
+                        {isCurrent && (
+                          <div className="absolute inset-0 bg-black/50 flex items-center justify-center text-[#ff4e4e]">
+                            <Play size={18} fill="currentColor" />
+                          </div>
+                        )}
+                      </div>
+                    )}
                     <div className="min-w-0 flex-1 py-0.5">
                       <h4
                         className={`text-xs font-semibold line-clamp-2 leading-snug ${
@@ -508,7 +655,7 @@ export default function YouTubePlayerView({
         </div>
       ) : (
         /* ===== ホーム / 検索結果グリッドモード ===== */
-        <div className="p-4 md:p-6 max-w-[1440px] mx-auto w-full flex-1 flex flex-col gap-5">
+        <div className="p-4 md:p-6 max-w-[1440px] mx-auto w-full flex-1 flex flex-col gap-6">
           {/* カテゴリチップ */}
           <div className="flex flex-wrap items-center gap-2">
             {CATEGORIES.map((category) => {
@@ -546,39 +693,106 @@ export default function YouTubePlayerView({
             </div>
           ) : (
             <>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-                {videos.map((video) => (
-                  <button
-                    key={video.id}
-                    type="button"
-                    onClick={() => onNavigate(`https://www.youtube.com/watch?v=${video.id}`)}
-                    className="flex flex-col text-left bg-[#181818] hover:bg-[#222222] border border-white/5 hover:border-white/15 rounded-xl overflow-hidden transition-all group cursor-pointer"
-                  >
-                    <div className="relative aspect-video w-full bg-black overflow-hidden">
-                      <img
-                        src={video.thumbnail || `https://i.ytimg.com/vi/${video.id}/mqdefault.jpg`}
-                        alt={video.title}
-                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
-                        loading="lazy"
-                      />
-                      <span className="absolute bottom-2 right-2 bg-black/85 text-[11px] px-1.5 py-0.5 rounded text-white font-mono">
-                        {video.duration}
-                      </span>
+              {/* ショート動画セクション（縦型 9:16 カード） */}
+              {shortVideos.length > 0 && (
+                <section className="flex flex-col gap-3">
+                  <div className="flex items-center gap-2">
+                    <span className="px-2 py-0.5 rounded-md bg-[#ff0000] text-white text-xs font-bold inline-flex items-center gap-1">
+                      <Smartphone size={13} />
+                      Shorts
+                    </span>
+                    <span className="text-sm font-bold text-white">ショート動画</span>
+                    <span className="text-xs text-gray-500">{shortVideos.length} 本</span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3.5">
+                    {shortVideos.map((video) => (
+                      <button
+                        key={video.id}
+                        type="button"
+                        onClick={() => onNavigate(getVideoUrl(video))}
+                        className="flex flex-col text-left bg-[#181818] hover:bg-[#222222] border border-white/5 hover:border-white/15 rounded-2xl overflow-hidden transition-all group cursor-pointer"
+                      >
+                        <div className="relative aspect-[9/16] w-full bg-black overflow-hidden">
+                          <img
+                            src={video.thumbnail || `https://i.ytimg.com/vi/${video.id}/oardefault.jpg`}
+                            alt={video.title}
+                            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                            loading="lazy"
+                            onError={(e) => {
+                              const img = e.currentTarget;
+                              if (!img.dataset.fb1) {
+                                img.dataset.fb1 = "1";
+                                img.src = `https://i.ytimg.com/vi/${video.id}/frame0.jpg`;
+                              } else if (!img.dataset.fb2) {
+                                img.dataset.fb2 = "1";
+                                img.src = `https://i.ytimg.com/vi/${video.id}/hqdefault.jpg`;
+                              }
+                            }}
+                          />
+                          <span className="absolute top-2 left-2 bg-[#ff0000]/90 text-[10px] font-bold px-2 py-0.5 rounded-full text-white shadow">
+                            Shorts
+                          </span>
+                          <div className="absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/90 via-black/45 to-transparent pointer-events-none" />
+                          <div className="absolute inset-x-0 bottom-0 p-2.5 flex flex-col gap-0.5">
+                            <h3 className="text-xs font-semibold text-white line-clamp-2 leading-snug drop-shadow">
+                              {video.title}
+                            </h3>
+                            {video.views && (
+                              <p className="text-[10px] text-gray-300 truncate">{video.views}</p>
+                            )}
+                          </div>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+              )}
+
+              {/* 通常動画セクション（横型 16:9 カード） */}
+              {regularVideos.length > 0 && (
+                <section className="flex flex-col gap-3">
+                  {shortVideos.length > 0 && (
+                    <div className="flex items-center gap-2">
+                      <span className="text-sm font-bold text-white">動画</span>
+                      <span className="text-xs text-gray-500">{regularVideos.length} 本</span>
                     </div>
-                    <div className="p-3 flex flex-col gap-1">
-                      <h3 className="text-sm font-semibold text-gray-100 line-clamp-2 leading-snug group-hover:text-white">
-                        {video.title}
-                      </h3>
-                      <p className="text-xs text-gray-400 truncate mt-0.5">{video.author}</p>
-                      {(video.views || video.published) && (
-                        <p className="text-[11px] text-gray-500 truncate">
-                          {[video.views, video.published].filter(Boolean).join(" • ")}
-                        </p>
-                      )}
-                    </div>
-                  </button>
-                ))}
-              </div>
+                  )}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+                    {regularVideos.map((video) => (
+                      <button
+                        key={video.id}
+                        type="button"
+                        onClick={() => onNavigate(getVideoUrl(video))}
+                        className="flex flex-col text-left bg-[#181818] hover:bg-[#222222] border border-white/5 hover:border-white/15 rounded-xl overflow-hidden transition-all group cursor-pointer"
+                      >
+                        <div className="relative aspect-video w-full bg-black overflow-hidden">
+                          <img
+                            src={video.thumbnail || `https://i.ytimg.com/vi/${video.id}/mqdefault.jpg`}
+                            alt={video.title}
+                            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                            loading="lazy"
+                          />
+                          <span className="absolute bottom-2 right-2 bg-black/85 text-[11px] px-1.5 py-0.5 rounded text-white font-mono">
+                            {video.duration}
+                          </span>
+                        </div>
+                        <div className="p-3 flex flex-col gap-1">
+                          <h3 className="text-sm font-semibold text-gray-100 line-clamp-2 leading-snug group-hover:text-white">
+                            {video.title}
+                          </h3>
+                          <p className="text-xs text-gray-400 truncate mt-0.5">{video.author}</p>
+                          {(video.views || video.published) && (
+                            <p className="text-[11px] text-gray-500 truncate">
+                              {[video.views, video.published].filter(Boolean).join(" • ")}
+                            </p>
+                          )}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+              )}
+
               {continuation && (
                 <div className="flex justify-center pt-2 pb-4">
                   <button

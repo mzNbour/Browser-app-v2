@@ -103,3 +103,20 @@ export function isYoutubeUrl(urlStr: string): boolean {
     /^[a-zA-Z0-9_-]{11}$/.test(urlStr.trim())
   );
 }
+
+/**
+ * URLがYouTubeショート動画(/shorts/...)であるかを判定します。
+ */
+export function isYoutubeShortsUrl(urlStr: string): boolean {
+  if (!urlStr) return false;
+  try {
+    const urlClean = urlStr.trim();
+    const urlObj = new URL(urlClean.startsWith("http") ? urlClean : `https://${urlClean}`);
+    if (urlObj.hostname.includes("youtube.com") || urlObj.hostname.includes("youtube-nocookie.com")) {
+      return /^\/shorts\/[a-zA-Z0-9_-]{11}/.test(urlObj.pathname);
+    }
+  } catch {
+    return /youtube\.com\/shorts\/[a-zA-Z0-9_-]{11}/i.test(urlStr);
+  }
+  return false;
+}

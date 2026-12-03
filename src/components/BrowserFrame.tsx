@@ -7,9 +7,10 @@ interface BrowserFrameProps {
   onRefresh: () => void;
   onInternalNavigate?: (url: string) => void;
   onTitleChange?: (title: string) => void;
+  isResizingSplit?: boolean;
 }
 
-export default function BrowserFrame({ tab, onRefresh, onInternalNavigate, onTitleChange }: BrowserFrameProps) {
+export default function BrowserFrame({ tab, onRefresh, onInternalNavigate, onTitleChange, isResizingSplit = false }: BrowserFrameProps) {
   const [iframeLoading, setIframeLoading] = useState(true);
   const [progress, setProgress] = useState(0);
   const [showProgressBar, setShowProgressBar] = useState(false);
@@ -108,7 +109,7 @@ export default function BrowserFrame({ tab, onRefresh, onInternalNavigate, onTit
           ref={iframeRef}
           src={tab.currentIframeUrl || undefined}
           onLoad={handleLoad}
-          className="w-full h-full border-none bg-white"
+          className={`w-full h-full border-none bg-white ${isResizingSplit ? "pointer-events-none" : ""}`}
           sandbox="allow-same-origin allow-scripts allow-forms allow-downloads allow-modals"
           referrerPolicy="strict-origin-when-cross-origin"
           allowFullScreen

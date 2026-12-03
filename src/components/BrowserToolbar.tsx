@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from "react";
-import { ArrowLeft, ArrowRight, RotateCw, Home, Search, Globe, Settings, Star, Bookmark, Plus, Trash2, ChevronDown } from "lucide-react";
+import { ArrowLeft, ArrowRight, RotateCw, Home, Search, Globe, Settings, Star, Bookmark, Plus, Trash2, ChevronDown, Columns2 } from "lucide-react";
 import { TabState, AppSettings, FavoriteItem, SearchEngine } from "../types";
 import { getFaviconUrl, getDomainHostname } from "../utils/favorites";
 import { SEARCH_ENGINES } from "../utils/urlHelper";
@@ -19,6 +19,8 @@ interface BrowserToolbarProps {
   onToggleFavorite: (title: string, url: string) => void;
   onRemoveFavorite: (id: string) => void;
   onAddFavorite: (title: string, url: string) => void;
+  isSplitMode?: boolean;
+  onToggleSplitMode?: () => void;
 }
 
 export default function BrowserToolbar({
@@ -36,6 +38,8 @@ export default function BrowserToolbar({
   onToggleFavorite,
   onRemoveFavorite,
   onAddFavorite,
+  isSplitMode = false,
+  onToggleSplitMode,
 }: BrowserToolbarProps) {
   const [inputValue, setInputValue] = useState(activeTab.url);
   const [isFavoritesOpen, setIsFavoritesOpen] = useState(false);
@@ -512,6 +516,25 @@ export default function BrowserToolbar({
           )}
 
 
+
+          {/* 2分割ビュー切り替えボタン */}
+          {onToggleSplitMode && (
+            <button
+              type="button"
+              onClick={onToggleSplitMode}
+              className={`${iconBtnShape} transition-colors cursor-pointer flex items-center gap-1 ${
+                isSplitMode
+                  ? isChrome
+                    ? "bg-[#1a73e8]/25 text-[#8ab4f8]"
+                    : "bg-[#0060df]/25 text-[#00ddff]"
+                  : styles.btnHover
+              }`}
+              title={isJa ? (isSplitMode ? "画面分割を終了" : "画面を2分割") : isSplitMode ? "Exit Split View" : "Split View"}
+              id="toolbar-split-btn"
+            >
+              <Columns2 className="w-4 h-4" />
+            </button>
+          )}
 
           {/* カスタマイズ設定ボタン */}
           <button

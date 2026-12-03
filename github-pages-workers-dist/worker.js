@@ -207,18 +207,28 @@ async function searchYoutubeVideos(query, hl = "ja", continuation = "") {
         const vr = node.videoRenderer;
         if (!seen.has(vr.videoId)) {
           seen.add(vr.videoId);
-          videos.push({
+          const isShort =
+            vr.navigationEndpoint?.commandMetadata?.webCommandMetadata?.webPageType === "WEB_PAGE_TYPE_SHORTS" ||
+            Boolean(vr.navigationEndpoint?.reelWatchEndpoint) ||
+            (Array.isArray(vr.thumbnailOverlays) &&
+              vr.thumbnailOverlays.some((o) => o?.thumbnailOverlayTimeStatusRenderer?.style === "SHORTS"));
+          const item = {
             id: vr.videoId,
             title: vr.title?.runs?.map((r) => r.text).join("") || vr.title?.simpleText || "",
             author:
               vr.ownerText?.runs?.map((r) => r.text).join("") ||
               vr.longBylineText?.runs?.map((r) => r.text).join("") ||
               "YouTube",
-            duration: vr.lengthText?.simpleText || "LIVE",
+            duration: isShort ? "Shorts" : vr.lengthText?.simpleText || "LIVE",
             views: vr.shortViewCountText?.simpleText || "",
             published: vr.publishedTimeText?.simpleText || "",
-            thumbnail: `https://i.ytimg.com/vi/${vr.videoId}/mqdefault.jpg`,
-          });
+            thumbnail: isShort
+              ? `https://i.ytimg.com/vi/${vr.videoId}/oardefault.jpg`
+              : `https://i.ytimg.com/vi/${vr.videoId}/mqdefault.jpg`,
+            isShort,
+          };
+          if (isShort) shortsVideos.push(item);
+          else videos.push(item);
         }
       }
       if (
@@ -237,15 +247,26 @@ async function searchYoutubeVideos(query, hl = "ja", continuation = "") {
           const badgeText =
             l.contentImage?.thumbnailViewModel?.overlays?.[0]?.thumbnailOverlayBadgeViewModel?.thumbnailBadges?.[0]
               ?.thumbnailBadgeViewModel?.text || "";
-          videos.push({
+          const tapCmd = l.rendererContext?.commandContext?.onTap?.innertubeCommand;
+          const isShort =
+            tapCmd?.commandMetadata?.webCommandMetadata?.webPageType === "WEB_PAGE_TYPE_SHORTS" ||
+            Boolean(tapCmd?.reelWatchEndpoint) ||
+            String(badgeText).toUpperCase() === "SHORTS";
+          const item = {
             id: vid,
             title: l.metadata?.lockupMetadataViewModel?.title?.content || "",
             author,
-            duration: badgeText || "動画",
+            duration: isShort ? "Shorts" : badgeText || "動画",
             views,
             published,
-            thumbnail: `https://i.ytimg.com/vi/${vid}/mqdefault.jpg`,
-          });
+            thumbnail: isShort
+              ? l.contentImage?.thumbnailViewModel?.image?.sources?.[0]?.url ||
+                `https://i.ytimg.com/vi/${vid}/oardefault.jpg`
+              : `https://i.ytimg.com/vi/${vid}/mqdefault.jpg`,
+            isShort,
+          };
+          if (isShort) shortsVideos.push(item);
+          else videos.push(item);
         }
       }
       if (node.shortsLockupViewModel) {
@@ -255,6 +276,10 @@ async function searchYoutubeVideos(query, hl = "ja", continuation = "") {
           (typeof s.entityId === "string" ? s.entityId.replace(/^shorts-shelf-item-/, "") : "");
         if (/^[a-zA-Z0-9_-]{11}$/.test(vid) && !seen.has(vid)) {
           seen.add(vid);
+          const thumbUrl =
+            s.thumbnailViewModel?.thumbnailViewModel?.image?.sources?.[0]?.url ||
+            s.onTap?.innertubeCommand?.reelWatchEndpoint?.thumbnail?.thumbnails?.[0]?.url ||
+            `https://i.ytimg.com/vi/${vid}/oardefault.jpg`;
           shortsVideos.push({
             id: vid,
             title: s.overlayMetadata?.primaryText?.content || s.accessibilityText || "YouTube Shorts",
@@ -262,7 +287,8 @@ async function searchYoutubeVideos(query, hl = "ja", continuation = "") {
             duration: "Shorts",
             views: s.overlayMetadata?.secondaryText?.content || "",
             published: "",
-            thumbnail: `https://i.ytimg.com/vi/${vid}/mqdefault.jpg`,
+            thumbnail: thumbUrl,
+            isShort: true,
           });
         }
       }
@@ -286,13 +312,24 @@ async function fetchYoutubeVideoInfo(id) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 9000);
   try {
-    const resp = await fetch(`https://www.youtube.com/watch?v=${id}&hl=ja&gl=JP`, {
-      signal: controller.signal,
-      headers: {
-        "User-Agent": MODERN_CHROME_UA,
-        "Accept-Language": "ja,en-US;q=0.8,en;q=0.6",
-      },
-    });
+    const [resp, shortsHead] = await Promise.all([
+      fetch(`https://www.youtube.com/watch?v=${id}&hl=ja&gl=JP`, {
+        signal: controller.signal,
+        headers: {
+          "User-Agent": MODERN_CHROME_UA,
+          "Accept-Language": "ja,en-US;q=0.8,en;q=0.6",
+        },
+      }),
+      fetch(`https://www.youtube.com/shorts/${id}`, {
+        method: "HEAD",
+        signal: controller.signal,
+        redirect: "manual",
+        headers: {
+          "User-Agent": MODERN_CHROME_UA,
+        },
+      }).catch(() => null),
+    ]);
+    const isShort = Boolean(shortsHead && shortsHead.status === 200);
     const html = await resp.text();
     const playerResp = extractJsonAfterMarker(html, /var ytInitialPlayerResponse\s*=\s*\{/);
     const initialData = extractJsonAfterMarker(html, /var ytInitialData\s*=\s*\{/);
@@ -310,14 +347,20 @@ async function fetchYoutubeVideoInfo(id) {
           const c = node.compactVideoRenderer;
           if (!seen.has(c.videoId)) {
             seen.add(c.videoId);
+            const cShort =
+              c.navigationEndpoint?.commandMetadata?.webCommandMetadata?.webPageType === "WEB_PAGE_TYPE_SHORTS" ||
+              Boolean(c.navigationEndpoint?.reelWatchEndpoint);
             relatedVideos.push({
               id: c.videoId,
               title: c.title?.simpleText || c.title?.runs?.map((r) => r.text).join("") || "",
               author: c.longBylineText?.runs?.[0]?.text || c.shortBylineText?.runs?.[0]?.text || "YouTube",
-              duration: c.lengthText?.simpleText || "LIVE",
+              duration: cShort ? "Shorts" : c.lengthText?.simpleText || "LIVE",
               views: c.shortViewCountText?.simpleText || "",
               published: c.publishedTimeText?.simpleText || "",
-              thumbnail: `https://i.ytimg.com/vi/${c.videoId}/mqdefault.jpg`,
+              thumbnail: cShort
+                ? `https://i.ytimg.com/vi/${c.videoId}/oardefault.jpg`
+                : `https://i.ytimg.com/vi/${c.videoId}/mqdefault.jpg`,
+              isShort: cShort,
             });
           }
         }
@@ -337,14 +380,46 @@ async function fetchYoutubeVideoInfo(id) {
             const badgeText =
               l.contentImage?.thumbnailViewModel?.overlays?.[0]?.thumbnailOverlayBadgeViewModel?.thumbnailBadges?.[0]
                 ?.thumbnailBadgeViewModel?.text || "";
+            const tapCmd = l.rendererContext?.commandContext?.onTap?.innertubeCommand;
+            const lShort =
+              tapCmd?.commandMetadata?.webCommandMetadata?.webPageType === "WEB_PAGE_TYPE_SHORTS" ||
+              Boolean(tapCmd?.reelWatchEndpoint) ||
+              String(badgeText).toUpperCase() === "SHORTS";
             relatedVideos.push({
               id: vid,
               title: l.metadata?.lockupMetadataViewModel?.title?.content || "",
               author,
-              duration: badgeText || "動画",
+              duration: lShort ? "Shorts" : badgeText || "動画",
               views,
               published,
-              thumbnail: `https://i.ytimg.com/vi/${vid}/mqdefault.jpg`,
+              thumbnail: lShort
+                ? l.contentImage?.thumbnailViewModel?.image?.sources?.[0]?.url ||
+                  `https://i.ytimg.com/vi/${vid}/oardefault.jpg`
+                : `https://i.ytimg.com/vi/${vid}/mqdefault.jpg`,
+              isShort: lShort,
+            });
+          }
+        }
+        if (node.shortsLockupViewModel) {
+          const s = node.shortsLockupViewModel;
+          const vid =
+            s.onTap?.innertubeCommand?.reelWatchEndpoint?.videoId ||
+            (typeof s.entityId === "string" ? s.entityId.replace(/^shorts-shelf-item-/, "") : "");
+          if (/^[a-zA-Z0-9_-]{11}$/.test(vid) && !seen.has(vid)) {
+            seen.add(vid);
+            const thumbUrl =
+              s.thumbnailViewModel?.thumbnailViewModel?.image?.sources?.[0]?.url ||
+              s.onTap?.innertubeCommand?.reelWatchEndpoint?.thumbnail?.thumbnails?.[0]?.url ||
+              `https://i.ytimg.com/vi/${vid}/oardefault.jpg`;
+            relatedVideos.push({
+              id: vid,
+              title: s.overlayMetadata?.primaryText?.content || s.accessibilityText || "YouTube Shorts",
+              author: "YouTube Shorts",
+              duration: "Shorts",
+              views: s.overlayMetadata?.secondaryText?.content || "",
+              published: "",
+              thumbnail: thumbUrl,
+              isShort: true,
             });
           }
         }
@@ -363,6 +438,7 @@ async function fetchYoutubeVideoInfo(id) {
       author: details.author || "",
       views: details.viewCount || "",
       isLive: Boolean(details.isLiveContent),
+      isShort,
       description: details.shortDescription || "",
       playabilityStatus: playability.status || "OK",
       reason: playability.reason || "",
@@ -1070,19 +1146,27 @@ async function renderModernGoogleSearchHtml(targetUrl, workerOrigin) {
 
   const videosHtml = videoResults.length
     ? `<div class="g-vid-list" id="g-vid-list">${videoResults
-        .map(
-          (v) => `
-        <a href="https://www.youtube.com/watch?v=${escapeHtml(v.id)}" class="g-vid-card">
+        .map((v) => {
+          const isShort = Boolean(v.isShort || v.duration === "Shorts");
+          const targetUrl = isShort
+            ? `https://www.youtube.com/shorts/${escapeHtml(v.id)}`
+            : `https://www.youtube.com/watch?v=${escapeHtml(v.id)}`;
+          return `
+        <a href="${targetUrl}" class="g-vid-card${isShort ? " is-short" : ""}" data-vid="${escapeHtml(v.id)}">
           <div class="g-vid-thumb">
-            <img src="${escapeHtml(v.thumbnail)}" alt="${escapeHtml(v.title)}" loading="lazy" />
-            <span class="g-vid-dur">${escapeHtml(v.duration)}</span>
+            <img src="${escapeHtml(v.thumbnail)}" alt="${escapeHtml(v.title)}" loading="lazy"${
+              isShort
+                ? ` onerror="this.onerror=null;this.src='https://i.ytimg.com/vi/${escapeHtml(v.id)}/mqdefault.jpg'"`
+                : ""
+            } />
+            <span class="g-vid-dur${isShort ? " is-short" : ""}">${escapeHtml(isShort ? "Shorts" : v.duration)}</span>
           </div>
           <div class="g-vid-body">
             <div class="g-vid-title">${escapeHtml(v.title)}</div>
-            <div class="g-vid-meta">YouTube · ${escapeHtml(v.author)}${v.views ? ` · ${escapeHtml(v.views)}` : ""}${v.published ? ` · ${escapeHtml(v.published)}` : ""}</div>
+            <div class="g-vid-meta">YouTube${isShort ? " Shorts" : ""} · ${escapeHtml(v.author)}${v.views ? ` · ${escapeHtml(v.views)}` : ""}${v.published ? ` · ${escapeHtml(v.published)}` : ""}</div>
           </div>
-        </a>`
-        )
+        </a>`;
+        })
         .join("")}</div>
         ${
           videoContinuation
@@ -1261,8 +1345,11 @@ async function renderModernGoogleSearchHtml(targetUrl, workerOrigin) {
     .g-vid-card { display: flex; gap: 16px; padding: 10px; border-radius: 12px; border: 1px solid #ebebeb; transition: background 0.15s; }
     .g-vid-card:hover { background: #f8f9fa; }
     .g-vid-thumb { position: relative; width: 192px; height: 108px; border-radius: 8px; overflow: hidden; flex-shrink: 0; background: #000; }
+    .g-vid-card.is-short .g-vid-thumb { width: 192px; height: 152px; display: flex; align-items: center; justify-content: center; background: #121212; }
     .g-vid-thumb img { width: 100%; height: 100%; object-fit: cover; }
+    .g-vid-card.is-short .g-vid-thumb img { width: 86px; height: 152px; object-fit: cover; border-radius: 6px; }
     .g-vid-dur { position: absolute; bottom: 6px; right: 6px; background: rgba(0, 0, 0, 0.8); color: #fff; font-size: 11px; padding: 2px 6px; border-radius: 4px; }
+    .g-vid-dur.is-short { background: #ff0000; font-weight: 700; }
     .g-vid-body { min-width: 0; display: flex; flex-direction: column; justify-content: center; }
     .g-vid-title { font-size: 17px; color: #1a0dab; line-height: 1.35; margin-bottom: 6px; }
     .g-vid-card:hover .g-vid-title { text-decoration: underline; }
@@ -1595,8 +1682,8 @@ async function renderModernGoogleSearchHtml(targetUrl, workerOrigin) {
         } else {
           var existingVids = document.querySelectorAll("#g-vid-list a");
           for (var evi = 0; evi < existingVids.length; evi++) {
-            var hrefAttr = existingVids[evi].getAttribute("href");
-            if (hrefAttr) seenMoreKeys[hrefAttr] = true;
+            var vidAttr = existingVids[evi].getAttribute("data-vid") || existingVids[evi].getAttribute("href");
+            if (vidAttr) seenMoreKeys[vidAttr] = true;
           }
         }
 
@@ -1659,20 +1746,28 @@ async function renderModernGoogleSearchHtml(targetUrl, workerOrigin) {
                 var list = document.getElementById("g-vid-list");
                 if (list) {
                   items.forEach(function(v) {
-                    var vUrl = "https://www.youtube.com/watch?v=" + String(v.id || "");
-                    if (!v.id || seenMoreKeys[vUrl]) return;
-                    seenMoreKeys[vUrl] = true;
+                    var vidId = String(v.id || "");
+                    if (!vidId || seenMoreKeys[vidId]) return;
+                    seenMoreKeys[vidId] = true;
                     added++;
+                    var isShort = Boolean(v.isShort || v.duration === "Shorts");
+                    var vUrl = isShort
+                      ? "https://www.youtube.com/shorts/" + vidId
+                      : "https://www.youtube.com/watch?v=" + vidId;
                     var a = document.createElement("a");
-                    a.className = "g-vid-card";
+                    a.className = isShort ? "g-vid-card is-short" : "g-vid-card";
                     a.href = vUrl;
-                    var metaParts = ["YouTube", v.author || "YouTube"];
+                    a.setAttribute("data-vid", vidId);
+                    var metaParts = [isShort ? "YouTube Shorts" : "YouTube", v.author || "YouTube"];
                     if (v.views) metaParts.push(v.views);
                     if (v.published) metaParts.push(v.published);
+                    var thumbSrc = v.thumbnail || (isShort
+                      ? "https://i.ytimg.com/vi/" + vidId + "/oardefault.jpg"
+                      : "https://i.ytimg.com/vi/" + vidId + "/mqdefault.jpg");
                     a.innerHTML =
                       '<div class="g-vid-thumb">' +
-                        '<img src="' + escapeHtmlClient(v.thumbnail || ("https://i.ytimg.com/vi/" + v.id + "/mqdefault.jpg")) + '" alt="' + escapeHtmlClient(v.title || "") + '" loading="lazy" />' +
-                        '<span class="g-vid-dur">' + escapeHtmlClient(v.duration || "動画") + '</span>' +
+                        '<img src="' + escapeHtmlClient(thumbSrc) + '" alt="' + escapeHtmlClient(v.title || "") + '" loading="lazy"' + (isShort ? ' onerror="this.onerror=null;this.src=\\'https://i.ytimg.com/vi/' + escapeHtmlClient(vidId) + '/mqdefault.jpg\\'"' : '') + ' />' +
+                        '<span class="g-vid-dur' + (isShort ? ' is-short' : '') + '">' + escapeHtmlClient(isShort ? "Shorts" : (v.duration || "動画")) + '</span>' +
                       '</div>' +
                       '<div class="g-vid-body">' +
                         '<div class="g-vid-title">' + escapeHtmlClient(v.title || "") + '</div>' +
@@ -2449,22 +2544,76 @@ export default {
 
         Object.entries(CORS_HEADERS).forEach(([k, v]) => newHeaders.set(k, v));
 
+        const proxyPrefix = `${url.origin}/proxy?url=`;
+
         if (contentType.includes("text/html")) {
           let html = await response.text();
           html = html.replace(/<meta[^>]*http-equiv=["']?(Content-Security-Policy|X-Frame-Options)["']?[^>]*>/gi, "");
+          html = html.replace(/<base\b[^>]*>/gi, "");
+
+          html = html.replace(/<link\b([^>]*)>/gi, (full, attrs) => {
+            if (!/(?:^|\s)rel=(?:"[^"]*\bstylesheet\b[^"]*"|'[^']*\bstylesheet\b[^']*'|[^\s>]*\bstylesheet\b[^\s>]*)/i.test(attrs)) {
+              return full;
+            }
+            const hrefMatch = attrs.match(/(?:^|\s)href=(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+            if (!hrefMatch) return full;
+            const rawHref = hrefMatch[1] ?? hrefMatch[2] ?? hrefMatch[3] ?? "";
+            if (!rawHref || /^(data:|blob:|javascript:|#)/i.test(rawHref) || rawHref.includes("/proxy?url=")) {
+              return full;
+            }
+            try {
+              const abs = new URL(decodeHtmlEntities(rawHref), finalUrl).toString();
+              const proxied = `${proxyPrefix}${encodeURIComponent(abs)}`;
+              const nextAttrs = attrs
+                .replace(/(?:^|\s)href=(?:"[^"]*"|'[^']*'|[^\s>]+)/i, ` href="${escapeHtml(proxied)}"`)
+                .replace(/(?:^|\s)integrity=(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
+              return `<link${nextAttrs}>`;
+            } catch {
+              return full;
+            }
+          });
+
           const baseTag = `<base href="${escapeHtml(finalUrl)}" target="_self">`;
           const syncUrlJson = finalUrl !== formattedUrl ? JSON.stringify(finalUrl) : "null";
           const injection = `\n${baseTag}\n${buildIframeBridge(parsedTarget.origin, syncUrlJson)}\n`;
 
-          if (/<head[^>]*>/i.test(html)) {
-            html = html.replace(/<head[^>]*>/i, `$&${injection}`);
-          } else if (/<html[^>]*>/i.test(html)) {
-            html = html.replace(/<html[^>]*>/i, `$&<head>${injection}</head>`);
+          if (/<head(?=[\s>])[^>]*>/i.test(html)) {
+            html = html.replace(/<head(?=[\s>])[^>]*>/i, `$&${injection}`);
+          } else if (/<html(?=[\s>])[^>]*>/i.test(html)) {
+            html = html.replace(/<html(?=[\s>])[^>]*>/i, `$&<head>${injection}</head>`);
           } else {
             html = injection + html;
           }
 
           return new Response(html, {
+            status: response.status,
+            headers: newHeaders,
+          });
+        }
+
+        if (contentType.includes("text/css")) {
+          let css = await response.text();
+          css = css.replace(/@import\s+(?:"([^"]+)"|'([^']+)')/gi, (full, q1, q2) => {
+            const raw = (q1 ?? q2 ?? "").trim();
+            if (!raw || /^(data:|blob:|#)/i.test(raw) || raw.includes("/proxy?url=")) return full;
+            try {
+              const abs = new URL(raw, finalUrl).toString();
+              return `@import "${proxyPrefix}${encodeURIComponent(abs)}"`;
+            } catch {
+              return full;
+            }
+          });
+          css = css.replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]+))\s*\)/gi, (full, q1, q2, q3) => {
+            const raw = (q1 ?? q2 ?? q3 ?? "").trim();
+            if (!raw || /^(data:|blob:|#)/i.test(raw) || raw.includes("/proxy?url=")) return full;
+            try {
+              const abs = new URL(raw, finalUrl).toString();
+              return `url("${proxyPrefix}${encodeURIComponent(abs)}")`;
+            } catch {
+              return full;
+            }
+          });
+          return new Response(css, {
             status: response.status,
             headers: newHeaders,
           });

@@ -9,6 +9,9 @@ interface BrowserTabsProps {
   onCloseTab: (id: string, e: React.MouseEvent) => void;
   onAddTab: () => void;
   settings: AppSettings;
+  isSplitMode?: boolean;
+  leftTabId?: string | null;
+  rightTabId?: string | null;
 }
 
 export default function BrowserTabs({
@@ -18,10 +21,32 @@ export default function BrowserTabs({
   onCloseTab,
   onAddTab,
   settings,
+  isSplitMode = false,
+  leftTabId = null,
+  rightTabId = null,
 }: BrowserTabsProps) {
   const isJa = settings.lang === "ja";
   const isVertical = settings.tabLayout === "vertical";
   const isChrome = (settings.browserDesign || "firefox") === "chrome";
+
+  const renderSplitBadge = (tabId: string) => {
+    if (!isSplitMode) return null;
+    if (tabId === leftTabId) {
+      return (
+        <span className="px-1 py-0.2 text-[9px] font-bold rounded bg-[#1a73e8]/25 text-[#8ab4f8] border border-[#1a73e8]/40 shrink-0">
+          {isJa ? "左" : "L"}
+        </span>
+      );
+    }
+    if (tabId === rightTabId) {
+      return (
+        <span className="px-1 py-0.2 text-[9px] font-bold rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 shrink-0">
+          {isJa ? "右" : "R"}
+        </span>
+      );
+    }
+    return null;
+  };
 
   // テーマ・ブラウザデザイン別の色合いマッピング
   const firefoxThemes = {
@@ -182,6 +207,7 @@ export default function BrowserTabs({
                 title={tab.title}
               >
                 <div className="flex-shrink-0">{renderTabIcon(tab)}</div>
+                {renderSplitBadge(tab.id)}
 
                 <span className="flex-1 truncate pr-1 select-none font-medium text-[11px] tracking-wide">
                   {tab.title}
@@ -256,6 +282,7 @@ export default function BrowserTabs({
                   )}
 
                   <div className="flex-shrink-0">{renderTabIcon(tab)}</div>
+                  {renderSplitBadge(tab.id)}
 
                   <span className="flex-1 truncate pr-0.5 select-none font-medium text-[11px] tracking-wide">
                     {tab.title}
@@ -319,6 +346,7 @@ export default function BrowserTabs({
               title={tab.title}
             >
               <div className="flex-shrink-0">{renderTabIcon(tab)}</div>
+              {renderSplitBadge(tab.id)}
 
               <span className="flex-1 truncate pr-1 select-none font-medium text-[11px] tracking-wide">
                 {tab.title}
