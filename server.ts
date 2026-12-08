@@ -3164,12 +3164,29 @@ function rewriteCssUrls(css: string, baseUrl: string, proxyPrefix: string): stri
   return out;
 }
 
+function getProxySelfOrigin(req: express.Request): string {
+  const rawHost = String(req.headers["x-forwarded-host"] || req.headers.host || "")
+    .split(",")[0]
+    .trim();
+  if (!rawHost) return "";
+  const rawProto = String(req.headers["x-forwarded-proto"] || req.protocol || "http")
+    .split(",")[0]
+    .trim()
+    .toLowerCase();
+  const isLocal = /^(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d+)?$/i.test(rawHost);
+  const proto = isLocal ? (rawProto === "https" ? "https" : "http") : "https";
+  return `${proto}://${rawHost}`;
+}
+
 function rewriteSrcsetAttr(rawSrcset: string, baseUrl: string, proxyPrefix: string): string {
+  const sentinel = "\u0000SRCSET_SPLIT\u0000";
   return rawSrcset
-    .split(",")
+    .replace(/(\s+\d+(?:\.\d+)?[wx])\s*,\s*/gi, `$1${sentinel}`)
+    .replace(/,\s+/g, sentinel)
+    .split(sentinel)
     .map((part) => {
       const trimmed = part.trim();
-      if (!trimmed) return part;
+      if (!trimmed) return "";
       const spaceIdx = trimmed.search(/\s/);
       const urlPart = spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx);
       const descPart = spaceIdx === -1 ? "" : trimmed.slice(spaceIdx);
@@ -3183,6 +3200,7 @@ function rewriteSrcsetAttr(rawSrcset: string, baseUrl: string, proxyPrefix: stri
         return trimmed;
       }
     })
+    .filter(Boolean)
     .join(", ");
 }
 
@@ -3391,6 +3409,37 @@ function buildSpaProxyRuntimeScript(
             });
           }
 
+          function rewriteRuntimeSrcset(rawSrcset) {
+            if (!rawSrcset || typeof rawSrcset !== "string") return rawSrcset;
+            var sentinel = "\\u0000SRCSET_SPLIT\\u0000";
+            return rawSrcset
+              .replace(/(\\s+\\d+(?:\\.\\d+)?[wx])\\s*,\\s*/gi, "$1" + sentinel)
+              .replace(/,\\s+/g, sentinel)
+              .split(sentinel)
+              .map(function(part) {
+                var trimmed = part.trim();
+                if (!trimmed) return "";
+                var sp = trimmed.search(/\\s/);
+                var u = sp === -1 ? trimmed : trimmed.slice(0, sp);
+                var d = sp === -1 ? "" : trimmed.slice(sp);
+                if (!u || /^(data:|blob:|javascript:|#)/i.test(u) || u.indexOf("/proxy?url=") !== -1) return trimmed;
+                return toProxiedUrl(u, false) + d;
+              })
+              .filter(Boolean)
+              .join(", ");
+          }
+
+          function isProxyLinkRel(relStr) {
+            var rel = String(relStr || "").toLowerCase();
+            return (
+              rel.indexOf("stylesheet") !== -1 ||
+              rel.indexOf("preload") !== -1 ||
+              rel.indexOf("prefetch") !== -1 ||
+              rel.indexOf("icon") !== -1 ||
+              rel.indexOf("manifest") !== -1
+            );
+          }
+
           patchUrlProp(typeof HTMLScriptElement !== "undefined" ? HTMLScriptElement.prototype : null, "src", function(el, val) {
             if (!val) return val;
             var isMod = String(el.type || "").toLowerCase() === "module";
@@ -3407,12 +3456,38 @@ function buildSpaProxyRuntimeScript(
             return toProxiedUrl(val, false);
           });
 
+          patchUrlProp(typeof HTMLImageElement !== "undefined" ? HTMLImageElement.prototype : null, "srcset", function(el, val) {
+            if (!val) return val;
+            return rewriteRuntimeSrcset(val);
+          });
+
+          patchUrlProp(typeof HTMLSourceElement !== "undefined" ? HTMLSourceElement.prototype : null, "src", function(el, val) {
+            if (!val) return val;
+            return toProxiedUrl(val, false);
+          });
+
+          patchUrlProp(typeof HTMLSourceElement !== "undefined" ? HTMLSourceElement.prototype : null, "srcset", function(el, val) {
+            if (!val) return val;
+            return rewriteRuntimeSrcset(val);
+          });
+
           patchUrlProp(typeof HTMLLinkElement !== "undefined" ? HTMLLinkElement.prototype : null, "href", function(el, val) {
             if (!val) return val;
             var rel = String(el.rel || "").toLowerCase();
-            if (rel.indexOf("stylesheet") !== -1 || rel.indexOf("preload") !== -1 || rel.indexOf("icon") !== -1) {
+            if (isProxyLinkRel(rel)) {
               return toProxiedUrl(val, rel.indexOf("modulepreload") !== -1);
             }
+            return val;
+          });
+
+          patchUrlProp(typeof HTMLLinkElement !== "undefined" ? HTMLLinkElement.prototype : null, "rel", function(el, val) {
+            try {
+              var rel = String(val || "").toLowerCase();
+              var curHref = el.getAttribute("href");
+              if (curHref && isProxyLinkRel(rel) && curHref.indexOf("/proxy?url=") === -1 && curHref.indexOf("/api/m/") === -1 && curHref.indexOf("/m/") === -1) {
+                el.setAttribute("href", toProxiedUrl(curHref, rel.indexOf("modulepreload") !== -1));
+              }
+            } catch(e) {}
             return val;
           });
 
@@ -3429,13 +3504,24 @@ function buildSpaProxyRuntimeScript(
                   if (tag === "SCRIPT") {
                     var isMod = String(this.getAttribute("type") || this.type || "").toLowerCase() === "module";
                     value = toProxiedUrl(value, isMod);
-                  } else if (tag === "IFRAME" || tag === "IMG" || tag === "SOURCE") {
+                  } else if (tag === "IFRAME" || tag === "IMG" || tag === "SOURCE" || tag === "VIDEO" || tag === "AUDIO") {
                     value = toProxiedUrl(value, false);
                   }
+                } else if (attrLower === "poster" && value && tag === "VIDEO") {
+                  value = toProxiedUrl(value, false);
+                } else if (attrLower === "srcset" && value && (tag === "IMG" || tag === "SOURCE")) {
+                  value = rewriteRuntimeSrcset(value);
+                } else if (attrLower === "imagesrcset" && value && tag === "LINK") {
+                  value = rewriteRuntimeSrcset(value);
                 } else if (attrLower === "href" && value && tag === "LINK") {
                   var rel = String(this.getAttribute("rel") || this.rel || "").toLowerCase();
-                  if (rel.indexOf("stylesheet") !== -1 || rel.indexOf("preload") !== -1 || rel.indexOf("icon") !== -1) {
+                  if (isProxyLinkRel(rel)) {
                     value = toProxiedUrl(value, rel.indexOf("modulepreload") !== -1);
+                  }
+                } else if (attrLower === "rel" && value && tag === "LINK") {
+                  var curHrefAttr = this.getAttribute("href");
+                  if (curHrefAttr && isProxyLinkRel(value) && curHrefAttr.indexOf("/proxy?url=") === -1 && curHrefAttr.indexOf("/api/m/") === -1 && curHrefAttr.indexOf("/m/") === -1) {
+                    nativeSetAttr.call(this, "href", toProxiedUrl(curHrefAttr, String(value).toLowerCase().indexOf("modulepreload") !== -1));
                   }
                 }
               } catch(e) {}
@@ -3626,12 +3712,19 @@ function rewriteProxyHtmlDocument(
       const relVal = (relMatch ? (relMatch[1] ?? relMatch[2] ?? relMatch[3] ?? "") : "").toLowerCase();
       const isStylesheet = /\bstylesheet\b/.test(relVal);
       const isModulePreload = /\bmodulepreload\b/.test(relVal);
-      const isStylePreload = /\bpreload\b/.test(relVal) && /\bas=(?:"style"|'style'|style)\b/i.test(attrs);
-      const isIcon = /\bicon\b/.test(relVal);
-      if (!isStylesheet && !isModulePreload && !isStylePreload && !isIcon) {
+      const isPreloadOrPrefetch = /\b(?:preload|prefetch)\b/.test(relVal);
+      const isIconOrManifest = /\b(?:icon|apple-touch-icon|mask-icon|manifest)\b/.test(relVal);
+      if (!isStylesheet && !isModulePreload && !isPreloadOrPrefetch && !isIconOrManifest) {
         return full;
       }
       let nextAttrs = rewriteTagAttrUrl(attrs, "href", isModulePreload);
+      const imgSsRegex = /(^|\s)(imagesrcset)=(?:"([^"]*)"|'([^']*)')/i;
+      const imgSsMatch = nextAttrs.match(imgSsRegex);
+      if (imgSsMatch) {
+        const rawSs = imgSsMatch[3] ?? imgSsMatch[4] ?? "";
+        const rewrittenSs = rewriteSrcsetAttr(rawSs, finalUrl, proxyPrefix);
+        nextAttrs = nextAttrs.replace(imgSsRegex, `$1${imgSsMatch[2]}="${escapeHtml(rewrittenSs)}"`);
+      }
       nextAttrs = nextAttrs
         .replace(/(?:^|\s)integrity=(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
         .replace(/(?:^|\s)nonce=(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
@@ -3645,26 +3738,32 @@ function rewriteProxyHtmlDocument(
 
     out = out.replace(/<img\b([^>]*)>/gi, (full, attrs) => {
       let nextAttrs = rewriteTagAttrUrl(attrs, "src", false);
-      const srcsetRegex = /(^|\s)srcset=(?:"([^"]*)"|'([^']*)')/i;
+      const srcsetRegex = /(^|\s)(srcset)=(?:"([^"]*)"|'([^']*)')/i;
       const ssMatch = nextAttrs.match(srcsetRegex);
       if (ssMatch) {
-        const rawSs = ssMatch[2] ?? ssMatch[3] ?? "";
+        const rawSs = ssMatch[3] ?? ssMatch[4] ?? "";
         const rewrittenSs = rewriteSrcsetAttr(rawSs, finalUrl, proxyPrefix);
-        nextAttrs = nextAttrs.replace(srcsetRegex, `$1srcset="${escapeHtml(rewrittenSs)}"`);
+        nextAttrs = nextAttrs.replace(srcsetRegex, `$1${ssMatch[2]}="${escapeHtml(rewrittenSs)}"`);
       }
       return `<img${nextAttrs}>`;
     });
 
     out = out.replace(/<source\b([^>]*)>/gi, (full, attrs) => {
       let nextAttrs = rewriteTagAttrUrl(attrs, "src", false);
-      const srcsetRegex = /(^|\s)srcset=(?:"([^"]*)"|'([^']*)')/i;
+      const srcsetRegex = /(^|\s)(srcset)=(?:"([^"]*)"|'([^']*)')/i;
       const ssMatch = nextAttrs.match(srcsetRegex);
       if (ssMatch) {
-        const rawSs = ssMatch[2] ?? ssMatch[3] ?? "";
+        const rawSs = ssMatch[3] ?? ssMatch[4] ?? "";
         const rewrittenSs = rewriteSrcsetAttr(rawSs, finalUrl, proxyPrefix);
-        nextAttrs = nextAttrs.replace(srcsetRegex, `$1srcset="${escapeHtml(rewrittenSs)}"`);
+        nextAttrs = nextAttrs.replace(srcsetRegex, `$1${ssMatch[2]}="${escapeHtml(rewrittenSs)}"`);
       }
       return `<source${nextAttrs}>`;
+    });
+
+    out = out.replace(/<video\b([^>]*)>/gi, (full, attrs) => {
+      let nextAttrs = rewriteTagAttrUrl(attrs, "poster", false);
+      nextAttrs = rewriteTagAttrUrl(nextAttrs, "src", false);
+      return `<video${nextAttrs}>`;
     });
 
     return out;
@@ -3820,7 +3919,9 @@ app.use("/api/m", async (req, res) => {
     const ct = upstream.headers.get("content-type") || "";
     if (ct.includes("text/css")) {
       const css = await upstream.text();
-      return res.send(rewriteCssUrls(css, upstream.url || targetUrl, "/api/proxy?url="));
+      const selfOrigin = getProxySelfOrigin(req);
+      const cssProxyPrefix = selfOrigin ? `${selfOrigin}/api/proxy?url=` : "/api/proxy?url=";
+      return res.send(rewriteCssUrls(css, upstream.url || targetUrl, cssProxyPrefix));
     }
 
     const buf = Buffer.from(await upstream.arrayBuffer());
@@ -4040,8 +4141,9 @@ app.all("/api/proxy", async (req, res) => {
       return res.end();
     }
 
-    const proxyPrefix = "/api/proxy?url=";
-    const moduleProxyPrefix = "/api/m/";
+    const selfOrigin = getProxySelfOrigin(req);
+    const proxyPrefix = selfOrigin ? `${selfOrigin}/api/proxy?url=` : "/api/proxy?url=";
+    const moduleProxyPrefix = selfOrigin ? `${selfOrigin}/api/m/` : "/api/m/";
 
     if (contentType.includes("text/html")) {
       const rawHtml = await response.text();
