@@ -281,10 +281,19 @@ export default function App() {
   useEffect(() => {
     const findSourceTabId = (source: MessageEventSource | null): string | null => {
       if (!source) return null;
-      for (const t of tabs) {
-        const iframeEl = document.getElementById(`iframe-element-${t.id}`) as HTMLIFrameElement | null;
-        if (iframeEl && iframeEl.contentWindow === source) {
-          return t.id;
+      let win: Window | null = source as Window;
+      for (let depth = 0; depth < 8 && win; depth++) {
+        for (const t of tabs) {
+          const iframeEl = document.getElementById(`iframe-element-${t.id}`) as HTMLIFrameElement | null;
+          if (iframeEl && iframeEl.contentWindow === win) {
+            return t.id;
+          }
+        }
+        try {
+          if (!win.parent || win.parent === win || win.parent === window) break;
+          win = win.parent;
+        } catch {
+          break;
         }
       }
       return null;

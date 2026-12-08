@@ -65,13 +65,26 @@ export default function BrowserFrame({ tab, onRefresh, onInternalNavigate, onTit
           onTitleChange(docTitle);
         }
 
-        const href = iframeRef.current.contentWindow.location.href;
-        if (!href || href === "about:blank" || href.startsWith("about:") || href.startsWith("chrome://")) {
-          return;
+        const cw = iframeRef.current.contentWindow as Window & { __ABOARD_VIRTUAL_URL__?: string };
+        const virtualUrl = cw.__ABOARD_VIRTUAL_URL__;
+        let actualUrl = "";
+        if (virtualUrl && /^https?:\/\//i.test(virtualUrl)) {
+          actualUrl = virtualUrl;
+        } else {
+          const href = cw.location.href;
+          if (!href || href === "about:blank" || href.startsWith("about:") || href.startsWith("chrome://")) {
+            return;
+          }
+          const urlObj = new URL(href);
+          const paramUrl = urlObj.searchParams.get("url");
+          if (paramUrl) {
+            actualUrl = paramUrl;
+          } else if (urlObj.origin !== window.location.origin && !urlObj.hostname.endsWith(".workers.dev")) {
+            actualUrl = href;
+          } else {
+            return;
+          }
         }
-
-        const urlObj = new URL(href);
-        const actualUrl = urlObj.searchParams.get("url") || href;
 
         if (actualUrl && actualUrl !== "about:blank" && !actualUrl.startsWith("about:") && !actualUrl.startsWith("chrome://") && onInternalNavigate) {
           const cleaned = extractCleanUrl(actualUrl);
@@ -110,7 +123,8 @@ export default function BrowserFrame({ tab, onRefresh, onInternalNavigate, onTit
           src={tab.currentIframeUrl || undefined}
           onLoad={handleLoad}
           className={`w-full h-full border-none bg-white ${isResizingSplit ? "pointer-events-none" : ""}`}
-          sandbox="allow-same-origin allow-scripts allow-forms allow-downloads allow-modals"
+          sandbox="allow-same-origin allow-scripts allow-forms allow-downloads allow-modals allow-pointer-lock allow-popups allow-popups-to-escape-sandbox allow-orientation-lock allow-presentation"
+          allow="autoplay; fullscreen; gamepad; pointer-lock; focus-without-user-activation *; accelerometer; gyroscope; magnetometer; clipboard-write; web-share; camera; microphone"
           referrerPolicy="strict-origin-when-cross-origin"
           allowFullScreen
           title={tab.title}
