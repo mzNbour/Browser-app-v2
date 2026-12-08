@@ -3204,6 +3204,63 @@ function rewriteSrcsetAttr(rawSrcset: string, baseUrl: string, proxyPrefix: stri
     .join(", ");
 }
 
+function rewriteEsModuleSpecifiers(
+  code: string,
+  baseUrl: string,
+  moduleProxyPrefix: string,
+  rewriteRelative = false
+): string {
+  const mapSpec = (rawSpec: string): string => {
+    const spec = String(rawSpec || "").trim();
+    if (
+      !spec ||
+      /^(?:data:|blob:|javascript:|node:|#)/i.test(spec) ||
+      spec.includes("/proxy?url=") ||
+      spec.includes("/api/m/") ||
+      spec.includes("/m/")
+    ) {
+      return rawSpec;
+    }
+    const isRootOrHttp =
+      spec.startsWith("/") || spec.startsWith("http://") || spec.startsWith("https://");
+    const isDotRelative = spec.startsWith("./") || spec.startsWith("../");
+    if (!isRootOrHttp && !(rewriteRelative && isDotRelative)) {
+      return rawSpec;
+    }
+    try {
+      const abs = new URL(spec, baseUrl).toString();
+      return toModuleProxyUrl(abs, moduleProxyPrefix) || rawSpec;
+    } catch {
+      return rawSpec;
+    }
+  };
+
+  let out = code;
+  out = out.replace(
+    /(^|[;}\r\n])([ \t]*import[ \t]*)(["'])([^"'\r\n]+)\3/g,
+    (_full, lead, kw, quote, spec) => `${lead}${kw}${quote}${mapSpec(spec)}${quote}`
+  );
+  out = out.replace(
+    /(^|[;}\r\n])([ \t]*(?:import|export)\b(?:[^{};\r\n"']|\{[^}]*\})*\bfrom[ \t]*)(["'])([^"'\r\n]+)\3/g,
+    (_full, lead, clause, quote, spec) => `${lead}${clause}${quote}${mapSpec(spec)}${quote}`
+  );
+  out = out.replace(
+    /(^|[^.\w$])(\bimport\s*\(\s*)(["'])([^"'\r\n]+)\3(\s*(?:,|\)))/g,
+    (_full, lead, fn, quote, spec, tail) => `${lead}${fn}${quote}${mapSpec(spec)}${quote}${tail}`
+  );
+  out = out.replace(
+    /(^|[^.\w$])([a-zA-Z_$][\w$]*\.ir\(\s*)(["'])(\/[^"'\r\n]+)\3(\s*\))/g,
+    (_full, lead, fn, quote, spec, tail) => `${lead}${fn}${quote}${mapSpec(spec)}${quote}${tail}`
+  );
+  if (out.includes("__reactRouterManifest")) {
+    out = out.replace(
+      /(["'])(\/(?:cdn|assets|_next|static|build)\/[^"'\r\n]+\.(?:m?js|css)(?:\?[^"'\r\n]*)?)\1/g,
+      (_full, quote, spec) => `${quote}${mapSpec(spec)}${quote}`
+    );
+  }
+  return out;
+}
+
 function buildSpaProxyRuntimeScript(
   finalUrl: string,
   proxyPrefix: string,
@@ -3235,7 +3292,7 @@ function buildSpaProxyRuntimeScript(
           try {
             var desiredRel = targetObj.pathname + targetObj.search + targetObj.hash;
             if ((window.location.pathname + window.location.search + window.location.hash) !== desiredRel) {
-              nativeReplaceState(window.history.state, "", desiredRel);
+              nativeReplaceState(window.history.state, "", proxyOrigin + desiredRel);
             }
           } catch(e) {}
 
@@ -3325,7 +3382,7 @@ function buildSpaProxyRuntimeScript(
                     realTop.postMessage({ type: "IFRAME_URL_SYNC", url: window.__ABOARD_VIRTUAL_URL__ }, "*");
                   } catch(e) {}
                 }
-                return nativeFn(state, title, resolved.pathname + resolved.search + resolved.hash);
+                return nativeFn(state, title, proxyOrigin + resolved.pathname + resolved.search + resolved.hash);
               } catch(err) {
                 return nativeFn(state, title, url);
               }
@@ -3798,7 +3855,16 @@ function rewriteProxyHtmlDocument(
           attrs = attrs
             .replace(/(?:^|\s)integrity=(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
             .replace(/(?:^|\s)nonce=(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
-          result += `<script${attrs}>${rest}`;
+          let finalRest = rest;
+          if (isModule) {
+            const closeIdx = rest.toLowerCase().lastIndexOf("</script>");
+            if (closeIdx > 0) {
+              const jsBody = rest.slice(0, closeIdx);
+              const closeTag = rest.slice(closeIdx);
+              finalRest = `${rewriteEsModuleSpecifiers(jsBody, finalUrl, moduleProxyPrefix, true)}${closeTag}`;
+            }
+          }
+          result += `<script${attrs}>${finalRest}`;
         } else {
           result += token;
         }
@@ -3917,11 +3983,16 @@ app.use("/api/m", async (req, res) => {
     }
 
     const ct = upstream.headers.get("content-type") || "";
+    const selfOrigin = getProxySelfOrigin(req);
     if (ct.includes("text/css")) {
       const css = await upstream.text();
-      const selfOrigin = getProxySelfOrigin(req);
       const cssProxyPrefix = selfOrigin ? `${selfOrigin}/api/proxy?url=` : "/api/proxy?url=";
       return res.send(rewriteCssUrls(css, upstream.url || targetUrl, cssProxyPrefix));
+    }
+    if (ct.includes("javascript") || ct.includes("ecmascript")) {
+      const js = await upstream.text();
+      const modPrefix = selfOrigin ? `${selfOrigin}/api/m/` : "/api/m/";
+      return res.send(rewriteEsModuleSpecifiers(js, upstream.url || targetUrl, modPrefix, false));
     }
 
     const buf = Buffer.from(await upstream.arrayBuffer());
