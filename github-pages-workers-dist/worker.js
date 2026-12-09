@@ -2461,6 +2461,16 @@ function buildSpaProxyRuntimeScript(finalUrl, proxyPrefix, moduleProxyPrefix, sy
           resolved = new URL(resolved.pathname + resolved.search + resolved.hash, cur.origin);
         }
         if (resolved.protocol !== "http:" && resolved.protocol !== "https:") return null;
+        if (
+          resolved.hostname === "challenges.cloudflare.com" ||
+          resolved.hostname === "hcaptcha.com" ||
+          resolved.hostname.slice(-13) === ".hcaptcha.com" ||
+          resolved.hostname === "recaptcha.net" ||
+          resolved.hostname === "www.recaptcha.net" ||
+          (resolved.hostname === "www.google.com" && resolved.pathname.indexOf("/recaptcha") === 0)
+        ) {
+          return null;
+        }
         return resolved;
       }
 
@@ -2773,6 +2783,7 @@ function buildSpaProxyRuntimeScript(finalUrl, proxyPrefix, moduleProxyPrefix, sy
       };
 
       window.addEventListener("submit", function(e) {
+        if (e.defaultPrevented) return;
         var form = e.target;
         if (!form || form.tagName !== "FORM") return;
         form.target = "_self";
@@ -2819,7 +2830,7 @@ function buildSpaProxyRuntimeScript(finalUrl, proxyPrefix, moduleProxyPrefix, sy
             return false;
           } catch(err) {}
         }
-      }, true);
+      }, false);
     })();
   </script>`;
 }
@@ -2840,7 +2851,18 @@ function rewriteProxyHtmlDocument(body, finalUrl, proxyPrefix, moduleProxyPrefix
       return attrs;
     }
     try {
-      const abs = new URL(decodeHtmlEntities(rawVal), finalUrl).toString();
+      const parsed = new URL(decodeHtmlEntities(rawVal), finalUrl);
+      if (
+        parsed.hostname === "challenges.cloudflare.com" ||
+        parsed.hostname === "hcaptcha.com" ||
+        parsed.hostname.endsWith(".hcaptcha.com") ||
+        parsed.hostname === "recaptcha.net" ||
+        parsed.hostname === "www.recaptcha.net" ||
+        (parsed.hostname === "www.google.com" && parsed.pathname.startsWith("/recaptcha"))
+      ) {
+        return attrs;
+      }
+      const abs = parsed.toString();
       const proxied = forModule
         ? toModuleProxyUrl(abs, moduleProxyPrefix) || `${proxyPrefix}${encodeURIComponent(abs)}`
         : `${proxyPrefix}${encodeURIComponent(abs)}`;
@@ -3514,18 +3536,47 @@ export default {
           });
         }
 
-        const upstreamHeaders = {
-          "User-Agent": MODERN_CHROME_UA,
-          Accept: request.headers.get("Accept") || "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-          "Accept-Language": "ja,en-US;q=0.7,en;q=0.3",
-          Referer: `${parsedTarget.origin}/`,
-        };
-        const reqCt = request.headers.get("Content-Type");
-        if (reqCt) upstreamHeaders["Content-Type"] = reqCt;
-        const reqRange = request.headers.get("Range");
-        if (reqRange) upstreamHeaders["Range"] = reqRange;
-
         const hasBody = !["GET", "HEAD", "OPTIONS"].includes(request.method.toUpperCase());
+        const skipReqHeaders = new Set([
+          "host",
+          "origin",
+          "referer",
+          "connection",
+          "keep-alive",
+          "transfer-encoding",
+          "content-length",
+          "accept-encoding",
+          "cookie",
+          "user-agent",
+          "accept-language",
+          "cdn-loop",
+          "true-client-ip",
+        ]);
+        const upstreamHeaders = {};
+        for (const [key, value] of request.headers.entries()) {
+          const lower = key.toLowerCase();
+          if (
+            skipReqHeaders.has(lower) ||
+            lower.startsWith("sec-fetch-") ||
+            lower.startsWith("sec-ch-ua") ||
+            lower.startsWith("x-forwarded-") ||
+            lower.startsWith("cf-") ||
+            lower === "x-real-ip"
+          ) {
+            continue;
+          }
+          upstreamHeaders[key] = value;
+        }
+        upstreamHeaders["User-Agent"] = MODERN_CHROME_UA;
+        if (!upstreamHeaders["accept"] && !upstreamHeaders["Accept"]) {
+          upstreamHeaders["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8";
+        }
+        upstreamHeaders["Accept-Language"] = "ja,en-US;q=0.7,en;q=0.3";
+        upstreamHeaders["Referer"] = `${parsedTarget.origin}/`;
+        if (hasBody) {
+          upstreamHeaders["Origin"] = parsedTarget.origin;
+        }
+
         const response = await fetch(formattedUrl, {
           method: request.method,
           headers: upstreamHeaders,

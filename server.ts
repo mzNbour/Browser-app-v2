@@ -3344,6 +3344,16 @@ function buildSpaProxyRuntimeScript(
               resolved = new URL(resolved.pathname + resolved.search + resolved.hash, cur.origin);
             }
             if (resolved.protocol !== "http:" && resolved.protocol !== "https:") return null;
+            if (
+              resolved.hostname === "challenges.cloudflare.com" ||
+              resolved.hostname === "hcaptcha.com" ||
+              resolved.hostname.slice(-13) === ".hcaptcha.com" ||
+              resolved.hostname === "recaptcha.net" ||
+              resolved.hostname === "www.recaptcha.net" ||
+              (resolved.hostname === "www.google.com" && resolved.pathname.indexOf("/recaptcha") === 0)
+            ) {
+              return null;
+            }
             return resolved;
           }
 
@@ -3677,6 +3687,7 @@ function buildSpaProxyRuntimeScript(
           };
 
           window.addEventListener("submit", function(e) {
+            if (e.defaultPrevented) return;
             var form = e.target;
             if (!form || form.tagName !== "FORM") return;
             form.target = "_self";
@@ -3723,7 +3734,7 @@ function buildSpaProxyRuntimeScript(
                 return false;
               } catch(err) {}
             }
-          }, true);
+          }, false);
         })();
       </script>`;
 }
@@ -3750,7 +3761,18 @@ function rewriteProxyHtmlDocument(
       return attrs;
     }
     try {
-      const abs = new URL(decodeHtmlEntities(rawVal), finalUrl).toString();
+      const parsed = new URL(decodeHtmlEntities(rawVal), finalUrl);
+      if (
+        parsed.hostname === "challenges.cloudflare.com" ||
+        parsed.hostname === "hcaptcha.com" ||
+        parsed.hostname.endsWith(".hcaptcha.com") ||
+        parsed.hostname === "recaptcha.net" ||
+        parsed.hostname === "www.recaptcha.net" ||
+        (parsed.hostname === "www.google.com" && parsed.pathname.startsWith("/recaptcha"))
+      ) {
+        return attrs;
+      }
+      const abs = parsed.toString();
       const proxied = forModule
         ? toModuleProxyUrl(abs, moduleProxyPrefix) || `${proxyPrefix}${encodeURIComponent(abs)}`
         : `${proxyPrefix}${encodeURIComponent(abs)}`;
@@ -4111,20 +4133,47 @@ app.all("/api/proxy", async (req, res) => {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 25000);
 
-    const upstreamHeaders: Record<string, string> = {
-      "User-Agent": MODERN_CHROME_UA,
-      Accept: String(req.headers.accept || "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8"),
-      "Accept-Language": "ja,en-US;q=0.7,en;q=0.3",
-      Referer: `${parsedTarget.origin}/`,
-    };
-    if (req.headers["content-type"]) {
-      upstreamHeaders["Content-Type"] = String(req.headers["content-type"]);
-    }
-    if (req.headers.range) {
-      upstreamHeaders["Range"] = String(req.headers.range);
-    }
-
     const hasBody = !["GET", "HEAD", "OPTIONS"].includes(req.method.toUpperCase());
+    const skipReqHeaders = new Set([
+      "host",
+      "origin",
+      "referer",
+      "connection",
+      "keep-alive",
+      "transfer-encoding",
+      "content-length",
+      "accept-encoding",
+      "cookie",
+      "user-agent",
+      "accept-language",
+      "cdn-loop",
+      "true-client-ip",
+    ]);
+    const upstreamHeaders: Record<string, string> = {};
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (v === undefined) continue;
+      const lower = k.toLowerCase();
+      if (
+        skipReqHeaders.has(lower) ||
+        lower.startsWith("sec-fetch-") ||
+        lower.startsWith("sec-ch-ua") ||
+        lower.startsWith("x-forwarded-") ||
+        lower.startsWith("cf-") ||
+        lower === "x-real-ip"
+      ) {
+        continue;
+      }
+      upstreamHeaders[k] = Array.isArray(v) ? v.join(", ") : String(v);
+    }
+    upstreamHeaders["User-Agent"] = MODERN_CHROME_UA;
+    if (!upstreamHeaders["accept"] && !upstreamHeaders["Accept"]) {
+      upstreamHeaders["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8";
+    }
+    upstreamHeaders["Accept-Language"] = "ja,en-US;q=0.7,en;q=0.3";
+    upstreamHeaders["Referer"] = `${parsedTarget.origin}/`;
+    if (hasBody) {
+      upstreamHeaders["Origin"] = parsedTarget.origin;
+    }
     let forwardBody: BodyInit | undefined;
     if (hasBody && req.body !== undefined) {
       if (Buffer.isBuffer(req.body)) {
@@ -4225,9 +4274,29 @@ app.all("/api/proxy", async (req, res) => {
     } else if (contentType.includes("text/css")) {
       const css = await response.text();
       res.send(rewriteCssUrls(css, finalUrl, proxyPrefix));
+    } else if (response.body) {
+      if (contentType.includes("text/event-stream")) {
+        res.setHeader("Cache-Control", "no-cache, no-transform");
+        res.setHeader("X-Accel-Buffering", "no");
+      }
+      res.flushHeaders?.();
+      const nodeStream = Readable.fromWeb(response.body as any);
+      nodeStream.on("error", (streamErr) => {
+        console.error("Proxy stream error:", streamErr);
+        if (!res.headersSent) {
+          res.status(502).end();
+        } else {
+          res.end();
+        }
+      });
+      req.on("close", () => {
+        try {
+          nodeStream.destroy();
+        } catch {}
+      });
+      nodeStream.pipe(res);
     } else {
-      const buffer = await response.arrayBuffer();
-      res.send(Buffer.from(buffer));
+      res.end();
     }
   } catch (err: any) {
     console.error("Proxy Error:", err);
