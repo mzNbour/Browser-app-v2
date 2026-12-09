@@ -20,6 +20,10 @@ function isLocalBackendHost(): boolean {
   return host === "localhost" || host === "127.0.0.1" || host.endsWith(".run.app");
 }
 
+if (typeof window !== "undefined") {
+  (window as Window & { __ABOARD_HOST__?: boolean }).__ABOARD_HOST__ = true;
+}
+
 export default function App() {
   const [tabs, setTabs] = useState<TabState[]>([]);
   const [activeTabId, setActiveTabId] = useState<string>("");
@@ -335,6 +339,31 @@ export default function App() {
             );
           }
         }
+      } else if (e.data.type === "ABOARD_RESOLVE_RELATIVE" && typeof e.data.path === "string") {
+        const sourceTab = tabs.find((t) => t.id === targetTabId);
+        if (sourceTab && sourceTab.url) {
+          try {
+            const intended = new URL(e.data.path, new URL(sourceTab.url).origin).toString();
+            const cleanUrl = extractCleanUrl(intended);
+            if (cleanUrl && /^https?:\/\//i.test(cleanUrl)) {
+              if (cleanUrl === sourceTab.url) {
+                const reloaded = resolveIframeUrl(cleanUrl);
+                setTabs((prev) =>
+                  prev.map((t) => (t.id === targetTabId ? { ...t, currentIframeUrl: "" } : t))
+                );
+                setTimeout(() => {
+                  setTabs((prev) =>
+                    prev.map((t) => (t.id === targetTabId ? { ...t, currentIframeUrl: reloaded } : t))
+                  );
+                }, 20);
+              } else {
+                handleInternalNavigate(targetTabId, cleanUrl);
+              }
+            }
+          } catch {
+            // ignore invalid path
+          }
+        }
       }
     };
     window.addEventListener("message", handleMessage);
@@ -574,6 +603,11 @@ export default function App() {
     // 白画面化や接続拒否、外部強制転送を起こすことなくiframe内で正常に表示されます
     return `/api/proxy?url=${encodeURIComponent(cleanUrl)}`;
   };
+
+  useEffect(() => {
+    (window as Window & { __ABOARD_RESOLVE_PROXY__?: (url: string) => string }).__ABOARD_RESOLVE_PROXY__ =
+      resolveIframeUrl;
+  }, [settings.customProxyUrl]);
 
   // 指定タブでのWebサイトへのナビゲーション・検索
   const handleNavigateForTab = (tabId: string, input: string) => {

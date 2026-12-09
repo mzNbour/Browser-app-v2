@@ -10,8 +10,8 @@ const ANDROID_VR_UA =
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS, PATCH",
-  "Access-Control-Allow-Headers": "*",
-  "Access-Control-Expose-Headers": "*",
+  "Access-Control-Allow-Headers": "*, X-Aboard-Cookie, Authorization, Content-Type",
+  "Access-Control-Expose-Headers": "*, X-Aboard-Set-Cookie",
 };
 
 function escapeHtml(str) {
@@ -2383,18 +2383,100 @@ function rewriteEsModuleSpecifiers(code, baseUrl, moduleProxyPrefix, rewriteRela
   return out;
 }
 
-function buildSpaProxyRuntimeScript(finalUrl, proxyPrefix, moduleProxyPrefix, syncUrlJson) {
+function extractSetCookieEntries(headers, fallbackUrl) {
+  const results = [];
+  let rawCookies = [];
+  try {
+    if (typeof headers.getSetCookie === "function") {
+      rawCookies = headers.getSetCookie() || [];
+    }
+  } catch {}
+  if (rawCookies.length === 0) {
+    const single = headers.get("set-cookie");
+    if (single) rawCookies = [single];
+  }
+  let baseDomain = "";
+  try {
+    baseDomain = new URL(fallbackUrl).hostname.toLowerCase();
+  } catch {}
+
+  for (const raw of rawCookies) {
+    if (!raw) continue;
+    const parts = raw.split(";");
+    const first = (parts[0] || "").trim();
+    const eqIdx = first.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const name = first.slice(0, eqIdx).trim();
+    const value = first.slice(eqIdx + 1).trim();
+    if (!name) continue;
+
+    let domain = baseDomain;
+    let hostOnly = true;
+    let path = "/";
+    let httpOnly = false;
+    let expiresAt = null;
+
+    for (let i = 1; i < parts.length; i++) {
+      const attr = parts[i].trim();
+      if (!attr) continue;
+      const attrEq = attr.indexOf("=");
+      const attrName = (attrEq === -1 ? attr : attr.slice(0, attrEq)).trim().toLowerCase();
+      const attrVal = attrEq === -1 ? "" : attr.slice(attrEq + 1).trim();
+      if (attrName === "domain" && attrVal) {
+        domain = attrVal.replace(/^\.+/, "").toLowerCase();
+        hostOnly = false;
+      } else if (attrName === "path" && attrVal) {
+        path = attrVal.startsWith("/") ? attrVal : "/";
+      } else if (attrName === "httponly") {
+        httpOnly = true;
+      } else if (attrName === "max-age" && attrVal !== "") {
+        const secs = Number(attrVal);
+        if (!Number.isNaN(secs)) {
+          expiresAt = secs <= 0 ? 0 : Date.now() + secs * 1000;
+        }
+      } else if (attrName === "expires" && attrVal && expiresAt === null) {
+        const ts = Date.parse(attrVal);
+        if (!Number.isNaN(ts)) {
+          expiresAt = ts;
+        }
+      }
+    }
+    if (!domain) continue;
+    results.push({ name, value, domain, hostOnly, path, httpOnly, expiresAt });
+  }
+  return results;
+}
+
+function buildSpaProxyRuntimeScript(finalUrl, proxyPrefix, moduleProxyPrefix, syncUrlJson, initialCookiesJson = "[]") {
   return `
   <script>
     (function() {
       var VIRTUAL_URL = ${JSON.stringify(finalUrl)};
       var PROXY_PREFIX = ${JSON.stringify(proxyPrefix)};
       var MODULE_PROXY_PREFIX = ${JSON.stringify(moduleProxyPrefix)};
-      var realTop = window.top;
+      var realTop = window.parent;
       var isPortalFrame = false;
       try {
-        isPortalFrame = window.parent === window.top;
+        var walkWin = window;
+        for (var wd = 0; wd < 8; wd++) {
+          if (!walkWin.parent || walkWin.parent === walkWin) break;
+          try {
+            if (walkWin.parent.__ABOARD_HOST__) {
+              realTop = walkWin.parent;
+              isPortalFrame = true;
+              break;
+            }
+          } catch(walkErr) {
+            break;
+          }
+          walkWin = walkWin.parent;
+        }
+        if (!isPortalFrame && window.parent === window.top && window.parent !== window) {
+          realTop = window.parent;
+          isPortalFrame = true;
+        }
       } catch(e) {
+        realTop = window.parent;
         isPortalFrame = false;
       }
 
@@ -2528,12 +2610,161 @@ function buildSpaProxyRuntimeScript(finalUrl, proxyPrefix, moduleProxyPrefix, sy
         } catch(e) {}
       }
 
+      var COOKIE_STORAGE_KEY = "__aboard_cookie_jar_v1__";
+      var cookieJar = [];
+      try {
+        if (isPortalFrame && realTop && Array.isArray(realTop.__ABOARD_COOKIE_JAR__)) {
+          cookieJar = realTop.__ABOARD_COOKIE_JAR__;
+        } else if (typeof sessionStorage !== "undefined") {
+          var savedJar = sessionStorage.getItem(COOKIE_STORAGE_KEY);
+          if (savedJar) {
+            var parsedJar = JSON.parse(savedJar);
+            if (Array.isArray(parsedJar)) cookieJar = parsedJar;
+          }
+        }
+      } catch(e) {}
+
+      function saveCookieJar() {
+        var now = Date.now();
+        cookieJar = cookieJar.filter(function(c) {
+          return c && c.name && (c.expiresAt === null || c.expiresAt === undefined || c.expiresAt > now);
+        });
+        try {
+          if (isPortalFrame && realTop) realTop.__ABOARD_COOKIE_JAR__ = cookieJar;
+        } catch(e) {}
+        try {
+          if (typeof sessionStorage !== "undefined") {
+            sessionStorage.setItem(COOKIE_STORAGE_KEY, JSON.stringify(cookieJar));
+          }
+        } catch(e) {}
+      }
+
+      function domainMatchesCookie(host, cookie) {
+        if (!host || !cookie || !cookie.domain) return false;
+        var h = host.toLowerCase();
+        var d = cookie.domain.toLowerCase();
+        if (cookie.hostOnly) return h === d;
+        return h === d || (h.length > d.length && h.slice(-(d.length + 1)) === "." + d);
+      }
+
+      function pathMatchesCookie(reqPath, cookiePath) {
+        var rp = reqPath || "/";
+        var cp = cookiePath || "/";
+        if (cp === "/" || rp === cp) return true;
+        if (rp.indexOf(cp) !== 0) return false;
+        return cp.charAt(cp.length - 1) === "/" || rp.charAt(cp.length) === "/";
+      }
+
+      function upsertCookie(entry) {
+        if (!entry || !entry.name || !entry.domain) return;
+        var now = Date.now();
+        cookieJar = cookieJar.filter(function(c) {
+          return !(c.name === entry.name && c.domain === entry.domain && c.path === entry.path);
+        });
+        if (entry.expiresAt === null || entry.expiresAt === undefined || entry.expiresAt > now) {
+          cookieJar.push(entry);
+        }
+      }
+
+      function ingestCookieList(list) {
+        if (!Array.isArray(list) || list.length === 0) return;
+        for (var i = 0; i < list.length; i++) {
+          upsertCookie(list[i]);
+        }
+        saveCookieJar();
+      }
+
+      function getCookieHeaderForUrl(urlObj, includeHttpOnly) {
+        if (!urlObj) return "";
+        var now = Date.now();
+        var host = (urlObj.hostname || "").toLowerCase();
+        var reqPath = urlObj.pathname || "/";
+        var matched = [];
+        for (var i = 0; i < cookieJar.length; i++) {
+          var c = cookieJar[i];
+          if (!c || !c.name) continue;
+          if (c.expiresAt !== null && c.expiresAt !== undefined && c.expiresAt <= now) continue;
+          if (!includeHttpOnly && c.httpOnly) continue;
+          if (domainMatchesCookie(host, c) && pathMatchesCookie(reqPath, c.path)) {
+            matched.push(c);
+          }
+        }
+        matched.sort(function(a, b) {
+          return (b.path || "/").length - (a.path || "/").length;
+        });
+        return matched.map(function(c) { return c.name + "=" + c.value; }).join("; ");
+      }
+
+      try {
+        ingestCookieList(${initialCookiesJson});
+      } catch(e) {}
+
+      try {
+        if (typeof Document !== "undefined" && Document.prototype) {
+          var cookieDesc = Object.getOwnPropertyDescriptor(Document.prototype, "cookie");
+          if (cookieDesc && cookieDesc.configurable) {
+            Object.defineProperty(Document.prototype, "cookie", {
+              configurable: true,
+              enumerable: cookieDesc.enumerable,
+              get: function() {
+                return getCookieHeaderForUrl(getVirtualUrlObj(), false);
+              },
+              set: function(rawCookieStr) {
+                try {
+                  var curUrl = getVirtualUrlObj();
+                  var parts = String(rawCookieStr || "").split(";");
+                  var first = (parts[0] || "").trim();
+                  var eq = first.indexOf("=");
+                  if (eq <= 0) return;
+                  var name = first.slice(0, eq).trim();
+                  var value = first.slice(eq + 1).trim();
+                  if (!name) return;
+                  var domain = curUrl.hostname.toLowerCase();
+                  var hostOnly = true;
+                  var path = "/";
+                  var expiresAt = null;
+                  for (var i = 1; i < parts.length; i++) {
+                    var attr = parts[i].trim();
+                    if (!attr) continue;
+                    var aeq = attr.indexOf("=");
+                    var an = (aeq === -1 ? attr : attr.slice(0, aeq)).trim().toLowerCase();
+                    var av = aeq === -1 ? "" : attr.slice(aeq + 1).trim();
+                    if (an === "domain" && av) {
+                      domain = av.replace(/^\\.+/, "").toLowerCase();
+                      hostOnly = false;
+                    } else if (an === "path" && av) {
+                      path = av.charAt(0) === "/" ? av : "/";
+                    } else if (an === "max-age" && av !== "") {
+                      var secs = Number(av);
+                      if (!isNaN(secs)) expiresAt = secs <= 0 ? 0 : Date.now() + secs * 1000;
+                    } else if (an === "expires" && av && expiresAt === null) {
+                      var ts = Date.parse(av);
+                      if (!isNaN(ts)) expiresAt = ts;
+                    }
+                  }
+                  upsertCookie({
+                    name: name,
+                    value: value,
+                    domain: domain,
+                    hostOnly: hostOnly,
+                    path: path,
+                    httpOnly: false,
+                    expiresAt: expiresAt
+                  });
+                  saveCookieJar();
+                } catch(e) {}
+              }
+            });
+          }
+        }
+      } catch(e) {}
+
       if (typeof window.fetch === "function") {
         var nativeFetch = window.fetch.bind(window);
         window.fetch = function(input, init) {
           try {
             var rawUrl = typeof input === "string" ? input : (input && typeof input.url === "string" ? input.url : (input instanceof URL ? input.toString() : ""));
-            var isNoCors = init && init.mode === "no-cors";
+            var isNoCors = (init && init.mode === "no-cors") || (typeof Request !== "undefined" && input instanceof Request && input.mode === "no-cors");
             if (rawUrl) {
               var resolved = resolveVirtualTarget(rawUrl);
               if (resolved) {
@@ -2543,11 +2774,37 @@ function buildSpaProxyRuntimeScript(finalUrl, proxyPrefix, moduleProxyPrefix, sy
                   rawUrl.indexOf(proxyOrigin) === 0;
                 if (!isNoCors || wasSameOrRelative) {
                   var proxied = toProxiedUrl(rawUrl, false);
+                  var cookieStr = getCookieHeaderForUrl(resolved, true);
+                  var fetchPromise;
                   if (typeof input === "string" || input instanceof URL) {
-                    return nativeFetch(proxied, init);
+                    if (cookieStr) {
+                      var nextInit = init ? Object.assign({}, init) : {};
+                      var hdrs = new Headers(nextInit.headers || undefined);
+                      if (!hdrs.has("X-Aboard-Cookie")) hdrs.set("X-Aboard-Cookie", cookieStr);
+                      nextInit.headers = hdrs;
+                      fetchPromise = nativeFetch(proxied, nextInit);
+                    } else {
+                      fetchPromise = nativeFetch(proxied, init);
+                    }
                   } else if (typeof Request !== "undefined" && input instanceof Request) {
                     var clonedReq = new Request(proxied, input);
-                    return nativeFetch(clonedReq, init);
+                    if (cookieStr) {
+                      var reqHdrs = new Headers((init && init.headers) || clonedReq.headers || undefined);
+                      if (!reqHdrs.has("X-Aboard-Cookie")) reqHdrs.set("X-Aboard-Cookie", cookieStr);
+                      var reqInit = init ? Object.assign({}, init, { headers: reqHdrs }) : { headers: reqHdrs };
+                      fetchPromise = nativeFetch(clonedReq, reqInit);
+                    } else {
+                      fetchPromise = nativeFetch(clonedReq, init);
+                    }
+                  }
+                  if (fetchPromise) {
+                    return fetchPromise.then(function(resp) {
+                      try {
+                        var scHdr = resp && resp.headers && resp.headers.get ? resp.headers.get("X-Aboard-Set-Cookie") : null;
+                        if (scHdr) ingestCookieList(JSON.parse(scHdr));
+                      } catch(ce) {}
+                      return resp;
+                    });
                   }
                 }
               }
@@ -2559,16 +2816,40 @@ function buildSpaProxyRuntimeScript(finalUrl, proxyPrefix, moduleProxyPrefix, sy
 
       if (typeof XMLHttpRequest !== "undefined" && XMLHttpRequest.prototype && XMLHttpRequest.prototype.open) {
         var nativeXhrOpen = XMLHttpRequest.prototype.open;
+        var nativeXhrSend = XMLHttpRequest.prototype.send;
         XMLHttpRequest.prototype.open = function(method, url) {
           try {
-            if (typeof url === "string") {
-              arguments[1] = toProxiedUrl(url, false);
-            } else if (url && typeof url.toString === "function") {
-              arguments[1] = toProxiedUrl(url.toString(), false);
+            var rawXhrUrl = typeof url === "string" ? url : (url && typeof url.toString === "function" ? url.toString() : "");
+            if (rawXhrUrl) {
+              this.__aboardResolvedTarget = resolveVirtualTarget(rawXhrUrl);
+              arguments[1] = toProxiedUrl(rawXhrUrl, false);
             }
           } catch(e) {}
           return nativeXhrOpen.apply(this, arguments);
         };
+        if (nativeXhrSend) {
+          XMLHttpRequest.prototype.send = function() {
+            try {
+              var xhr = this;
+              if (xhr.__aboardResolvedTarget) {
+                var cookieStr = getCookieHeaderForUrl(xhr.__aboardResolvedTarget, true);
+                if (cookieStr) {
+                  try { xhr.setRequestHeader("X-Aboard-Cookie", cookieStr); } catch(he) {}
+                }
+                xhr.addEventListener("readystatechange", function() {
+                  if (xhr.readyState >= 2 && !xhr.__aboardCookiesRead) {
+                    xhr.__aboardCookiesRead = true;
+                    try {
+                      var scHdr = xhr.getResponseHeader("X-Aboard-Set-Cookie");
+                      if (scHdr) ingestCookieList(JSON.parse(scHdr));
+                    } catch(ce) {}
+                  }
+                });
+              }
+            } catch(e) {}
+            return nativeXhrSend.apply(this, arguments);
+          };
+        }
       }
 
       function patchUrlProp(Proto, propName, shouldRewriteFn) {
@@ -2746,16 +3027,30 @@ function buildSpaProxyRuntimeScript(finalUrl, proxyPrefix, moduleProxyPrefix, sy
       function navigateParent(cleanUrl) {
         if (!cleanUrl) return;
         try {
-          realTop.postMessage({ type: "IFRAME_NAVIGATE", url: cleanUrl }, "*");
+          var currentVirtual = getVirtualUrlObj().toString();
+          if (isPortalFrame && cleanUrl !== currentVirtual) {
+            realTop.postMessage({ type: "IFRAME_NAVIGATE", url: cleanUrl }, "*");
+          } else {
+            window.location.replace(toProxiedUrl(cleanUrl, false));
+          }
         } catch(e) {}
       }
 
       window.addEventListener("click", function(e) {
-        var curr = e.target;
         var anchor = null;
-        while (curr && curr !== document && curr !== document.body) {
-          if (curr.tagName === "A") { anchor = curr; break; }
-          curr = curr.parentElement;
+        if (e.composedPath) {
+          var path = e.composedPath();
+          for (var pi = 0; pi < path.length; pi++) {
+            var node = path[pi];
+            if (node && node.tagName === "A") { anchor = node; break; }
+          }
+        }
+        if (!anchor) {
+          var curr = e.target;
+          while (curr && curr !== document && curr !== document.body) {
+            if (curr.tagName === "A") { anchor = curr; break; }
+            curr = curr.parentElement;
+          }
         }
         if (anchor) {
           if (anchor.hasAttribute("download")) return;
@@ -2782,25 +3077,59 @@ function buildSpaProxyRuntimeScript(finalUrl, proxyPrefix, moduleProxyPrefix, sy
         return null;
       };
 
+      function resolveFormTarget(form) {
+        var rawAction = form.getAttribute("action");
+        var baseUri = window.__ABOARD_VIRTUAL_URL__ || document.baseURI || window.location.href;
+        var targetUrlObj;
+        if (rawAction && rawAction.trim() !== "") {
+          targetUrlObj = new URL(rawAction, baseUri);
+        } else {
+          var cur = new URL(baseUri);
+          targetUrlObj = new URL(cur.origin + cur.pathname);
+        }
+        if (targetUrlObj.origin === proxyOrigin && !isAlreadyProxiedPath(targetUrlObj.pathname)) {
+          targetUrlObj = new URL(targetUrlObj.pathname + targetUrlObj.search + targetUrlObj.hash, getVirtualUrlObj().origin);
+        }
+        return targetUrlObj;
+      }
+
+      if (typeof HTMLFormElement !== "undefined" && HTMLFormElement.prototype && HTMLFormElement.prototype.submit) {
+        var nativeFormSubmit = HTMLFormElement.prototype.submit;
+        HTMLFormElement.prototype.submit = function() {
+          try {
+            var form = this;
+            form.target = "_self";
+            var method = String(form.method || "get").toLowerCase();
+            var targetUrlObj = resolveFormTarget(form);
+            var isDdgForm = method === "post" && /duckduckgo\\.com\\/(html|lite)/i.test(targetUrlObj.toString());
+            if (method === "get" || isDdgForm) {
+              var formData = new FormData(form);
+              var seenKeys = {};
+              formData.forEach(function(_, key) {
+                if (key && !seenKeys[key]) { targetUrlObj.searchParams.delete(key); seenKeys[key] = true; }
+              });
+              formData.forEach(function(val, key) {
+                if (key && typeof val === "string") targetUrlObj.searchParams.append(key, val);
+              });
+              targetUrlObj.searchParams.delete("igu");
+              navigateParent(extractCleanUrl(targetUrlObj.toString()));
+              return;
+            }
+            form.setAttribute("action", toProxiedUrl(targetUrlObj.toString(), false));
+          } catch(err) {}
+          return nativeFormSubmit.apply(this, arguments);
+        };
+      }
+
       window.addEventListener("submit", function(e) {
         if (e.defaultPrevented) return;
         var form = e.target;
         if (!form || form.tagName !== "FORM") return;
         form.target = "_self";
         var method = (form.method || "get").toLowerCase();
-        var rawAction = form.getAttribute("action");
-        var baseUri = window.__ABOARD_VIRTUAL_URL__ || document.baseURI || window.location.href;
         var targetUrlObj;
         try {
-          if (rawAction && rawAction.trim() !== "") {
-            targetUrlObj = new URL(rawAction, baseUri);
-          } else {
-            var cur = new URL(baseUri);
-            targetUrlObj = new URL(cur.origin + cur.pathname);
-          }
-          if (targetUrlObj.origin === proxyOrigin && !isAlreadyProxiedPath(targetUrlObj.pathname)) {
-            targetUrlObj = new URL(targetUrlObj.pathname + targetUrlObj.search + targetUrlObj.hash, getVirtualUrlObj().origin);
-          }
+          targetUrlObj = resolveFormTarget(form);
         } catch(err) {
           return;
         }
@@ -2829,8 +3158,45 @@ function buildSpaProxyRuntimeScript(finalUrl, proxyPrefix, moduleProxyPrefix, sy
             if (e.stopImmediatePropagation) e.stopImmediatePropagation();
             return false;
           } catch(err) {}
+        } else {
+          try {
+            form.setAttribute("action", toProxiedUrl(targetUrlObj.toString(), false));
+          } catch(err) {}
         }
       }, false);
+
+      try {
+        if (window.navigation && typeof window.navigation.addEventListener === "function") {
+          window.navigation.addEventListener("navigate", function(e) {
+            try {
+              if (!e || !e.destination || !e.destination.url) return;
+              if (e.destination.sameDocument) return;
+              var destStr = String(e.destination.url);
+              if (!destStr || destStr === "about:blank" || destStr.indexOf("javascript:") === 0) return;
+              var destObj = new URL(destStr, window.location.href);
+              if (destObj.origin === proxyOrigin && isAlreadyProxiedPath(destObj.pathname)) {
+                return;
+              }
+              if (e.navigationType === "reload") {
+                if (e.cancelable) {
+                  e.preventDefault();
+                  window.location.replace(toProxiedUrl(getVirtualUrlObj().toString(), false));
+                }
+                return;
+              }
+              if (destObj.origin === proxyOrigin) {
+                destObj = new URL(destObj.pathname + destObj.search + destObj.hash, getVirtualUrlObj().origin);
+              }
+              if (destObj.protocol === "http:" || destObj.protocol === "https:") {
+                if (e.cancelable) {
+                  e.preventDefault();
+                  navigateParent(extractCleanUrl(destObj.toString()));
+                }
+              }
+            } catch(err) {}
+          });
+        }
+      } catch(e) {}
     })();
   </script>`;
 }
@@ -3020,10 +3386,12 @@ function rewriteProxyHtmlDocument(body, finalUrl, proxyPrefix, moduleProxyPrefix
 export default {
   async fetch(request, env) {
     if (request.method === "OPTIONS") {
+      const reqHdrs = request.headers.get("access-control-request-headers") || CORS_HEADERS["Access-Control-Allow-Headers"];
       return new Response(null, {
         status: 204,
         headers: {
           ...CORS_HEADERS,
+          "Access-Control-Allow-Headers": reqHdrs,
           "Access-Control-Max-Age": "86400",
         },
       });
@@ -3557,6 +3925,7 @@ export default {
           const lower = key.toLowerCase();
           if (
             skipReqHeaders.has(lower) ||
+            lower === "x-aboard-cookie" ||
             lower.startsWith("sec-fetch-") ||
             lower.startsWith("sec-ch-ua") ||
             lower.startsWith("x-forwarded-") ||
@@ -3566,6 +3935,10 @@ export default {
             continue;
           }
           upstreamHeaders[key] = value;
+        }
+        const aboardCookie = request.headers.get("x-aboard-cookie");
+        if (aboardCookie) {
+          upstreamHeaders["Cookie"] = aboardCookie;
         }
         upstreamHeaders["User-Agent"] = MODERN_CHROME_UA;
         if (!upstreamHeaders["accept"] && !upstreamHeaders["Accept"]) {
@@ -3585,6 +3958,7 @@ export default {
 
         const finalUrl = response.url || formattedUrl;
         const contentType = response.headers.get("content-type") || "";
+        const parsedUpstreamCookies = extractSetCookieEntries(response.headers, finalUrl);
 
         const newHeaders = new Headers();
         for (const [key, value] of response.headers.entries()) {
@@ -3598,6 +3972,7 @@ export default {
             lowerKey === "cross-origin-opener-policy" ||
             lowerKey === "cross-origin-resource-policy" ||
             lowerKey === "access-control-allow-origin" ||
+            lowerKey === "set-cookie" ||
             lowerKey === "x-webkit-csp" ||
             lowerKey === "frame-ancestors" ||
             lowerKey === "content-encoding" ||
@@ -3610,6 +3985,9 @@ export default {
 
         Object.entries(CORS_HEADERS).forEach(([k, v]) => newHeaders.set(k, v));
         newHeaders.set("Cross-Origin-Resource-Policy", "cross-origin");
+        if (parsedUpstreamCookies.length > 0) {
+          newHeaders.set("X-Aboard-Set-Cookie", JSON.stringify(parsedUpstreamCookies));
+        }
 
         if (request.method === "HEAD") {
           return new Response(null, {
@@ -3624,7 +4002,13 @@ export default {
         if (contentType.includes("text/html")) {
           const rawHtml = await response.text();
           const syncUrlJson = finalUrl !== formattedUrl && !isGoogleMainHost ? JSON.stringify(finalUrl) : "null";
-          const runtimeScript = buildSpaProxyRuntimeScript(finalUrl, proxyPrefix, moduleProxyPrefix, syncUrlJson);
+          const runtimeScript = buildSpaProxyRuntimeScript(
+            finalUrl,
+            proxyPrefix,
+            moduleProxyPrefix,
+            syncUrlJson,
+            JSON.stringify(parsedUpstreamCookies)
+          );
           const rewrittenHtml = rewriteProxyHtmlDocument(rawHtml, finalUrl, proxyPrefix, moduleProxyPrefix, runtimeScript);
 
           return new Response(rewrittenHtml, {
@@ -3650,6 +4034,26 @@ export default {
           status: 500,
           headers: CORS_HEADERS,
         });
+      }
+    }
+
+    if (request.method === "GET") {
+      try {
+        const ref = request.headers.get("referer");
+        if (ref) {
+          const refUrl = new URL(ref);
+          const refTarget = refUrl.searchParams.get("url");
+          if (refTarget && /^https?:\/\//i.test(refTarget)) {
+            const intended = new URL(url.pathname + url.search, new URL(refTarget).origin).toString();
+            return Response.redirect(`${url.origin}/proxy?url=${encodeURIComponent(intended)}`, 302);
+          }
+        }
+      } catch {}
+      if (request.headers.get("sec-fetch-dest") === "iframe") {
+        return new Response(
+          `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Loading...</title></head><body style="background:#0c0c0d;color:#bfbfc9;font-family:sans-serif;"><script>(function(){try{if(window.parent&&window.parent!==window){window.parent.postMessage({type:"ABOARD_RESOLVE_RELATIVE",path:location.pathname+location.search+location.hash},"*");}}catch(e){}})();</script></body></html>`,
+          { status: 200, headers: { "Content-Type": "text/html; charset=utf-8", ...CORS_HEADERS } }
+        );
       }
     }
 

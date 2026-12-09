@@ -21,6 +21,19 @@ export default function BrowserFrame({ tab, onRefresh, onInternalNavigate, onTit
   }, [tab.currentIframeUrl]);
 
   useEffect(() => {
+    try {
+      if (tab.url && /^https?:\/\//i.test(tab.url)) {
+        const u = new URL(tab.url);
+        const w = window as Window & { __ABOARD_TAB_ORIGINS__?: Record<string, string> };
+        if (!w.__ABOARD_TAB_ORIGINS__) w.__ABOARD_TAB_ORIGINS__ = {};
+        w.__ABOARD_TAB_ORIGINS__[`iframe-element-${tab.id}`] = u.origin;
+      }
+    } catch {
+      // ignore
+    }
+  }, [tab.id, tab.url]);
+
+  useEffect(() => {
     let interval: NodeJS.Timeout | null = null;
     if (iframeLoading) {
       setShowProgressBar(true);
@@ -54,24 +67,38 @@ export default function BrowserFrame({ tab, onRefresh, onInternalNavigate, onTit
 
     try {
       if (iframeRef.current && iframeRef.current.contentWindow) {
-        const docTitle = iframeRef.current.contentDocument?.title?.trim();
-        if (
-          docTitle &&
-          docTitle !== "New Tab" &&
-          docTitle !== "about:blank" &&
-          !/^https?:\/\//i.test(docTitle) &&
-          onTitleChange
-        ) {
-          onTitleChange(docTitle);
+        const cw = iframeRef.current.contentWindow as Window & { __ABOARD_VIRTUAL_URL__?: string };
+        const href = cw.location.href;
+        let isLocalUnproxiedPath = false;
+        try {
+          if (href && href !== "about:blank" && !href.startsWith("about:")) {
+            const parsedHref = new URL(href);
+            isLocalUnproxiedPath =
+              parsedHref.origin === window.location.origin &&
+              !parsedHref.searchParams.get("url");
+          }
+        } catch {
+          // ignore
         }
 
-        const cw = iframeRef.current.contentWindow as Window & { __ABOARD_VIRTUAL_URL__?: string };
+        if (!isLocalUnproxiedPath) {
+          const docTitle = iframeRef.current.contentDocument?.title?.trim();
+          if (
+            docTitle &&
+            docTitle !== "New Tab" &&
+            docTitle !== "about:blank" &&
+            !/^https?:\/\//i.test(docTitle) &&
+            onTitleChange
+          ) {
+            onTitleChange(docTitle);
+          }
+        }
+
         const virtualUrl = cw.__ABOARD_VIRTUAL_URL__;
         let actualUrl = "";
         if (virtualUrl && /^https?:\/\//i.test(virtualUrl)) {
           actualUrl = virtualUrl;
         } else {
-          const href = cw.location.href;
           if (!href || href === "about:blank" || href.startsWith("about:") || href.startsWith("chrome://")) {
             return;
           }
