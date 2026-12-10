@@ -3261,6 +3261,196 @@ function rewriteEsModuleSpecifiers(
   return out;
 }
 
+function rewriteWindowTopRefs(code: string): string {
+  if (!code || !code.includes(".top")) return code;
+  const len = code.length;
+  let out = "";
+  let chunkStart = 0;
+  let i = 0;
+  let canRegex = true;
+  let prevChar = "";
+  const tplStack: number[] = [];
+
+  const reRegexPrefix = /[=(,:!&|?{};~^+\-*%<>[\n]/;
+  const kwRe = /\b(?:return|case|throw|in|of|typeof|void|delete|await|yield|new|else|do)$/;
+  const replaceSegment = (seg: string): string =>
+    seg.replace(
+      /(?<![.\w$])(?:window|globalThis)(?:\s*\?\s*)?\.top(?![\w$])(?!\s*=(?![=>]))/g,
+      "(window.__ABOARD_TAB_ROOT_WIN__||window.top)"
+    );
+
+  const skipQuoted = (q: string) => {
+    i++;
+    while (i < len) {
+      const ch = code[i];
+      if (ch === "\\") {
+        i += 2;
+        continue;
+      }
+      if (ch === q) {
+        i++;
+        break;
+      }
+      i++;
+    }
+    canRegex = false;
+    prevChar = q;
+  };
+
+  const skipTemplateText = () => {
+    while (i < len) {
+      const ch = code[i];
+      if (ch === "\\") {
+        i += 2;
+        continue;
+      }
+      if (ch === "`") {
+        i++;
+        canRegex = false;
+        prevChar = "`";
+        return;
+      }
+      if (ch === "$" && code[i + 1] === "{") {
+        i += 2;
+        out += code.slice(chunkStart, i);
+        chunkStart = i;
+        tplStack.push(0);
+        canRegex = true;
+        prevChar = "{";
+        return;
+      }
+      i++;
+    }
+  };
+
+  while (i < len) {
+    const ch = code[i];
+    if (ch === '"' || ch === "'") {
+      out += replaceSegment(code.slice(chunkStart, i));
+      const litStart = i;
+      skipQuoted(ch);
+      out += code.slice(litStart, i);
+      chunkStart = i;
+      continue;
+    }
+    if (ch === "`") {
+      out += replaceSegment(code.slice(chunkStart, i));
+      const tplStart = i;
+      i++;
+      chunkStart = tplStart;
+      skipTemplateText();
+      if (i > chunkStart) {
+        out += code.slice(chunkStart, i);
+        chunkStart = i;
+      }
+      continue;
+    }
+    if (ch === "/") {
+      const next = code[i + 1];
+      if (next === "/") {
+        out += replaceSegment(code.slice(chunkStart, i));
+        const cStart = i;
+        i += 2;
+        while (i < len && code[i] !== "\n" && code[i] !== "\r") i++;
+        out += code.slice(cStart, i);
+        chunkStart = i;
+        continue;
+      }
+      if (next === "*") {
+        out += replaceSegment(code.slice(chunkStart, i));
+        const cStart = i;
+        i += 2;
+        while (i < len && !(code[i] === "*" && code[i + 1] === "/")) i++;
+        if (i < len) i += 2;
+        out += code.slice(cStart, i);
+        chunkStart = i;
+        continue;
+      }
+      if (canRegex) {
+        out += replaceSegment(code.slice(chunkStart, i));
+        const rStart = i;
+        i++;
+        let inClass = false;
+        while (i < len) {
+          const rc = code[i];
+          if (rc === "\\") {
+            i += 2;
+            continue;
+          }
+          if (rc === "[") inClass = true;
+          else if (rc === "]" && inClass) inClass = false;
+          else if (rc === "/" && !inClass) {
+            i++;
+            break;
+          } else if (rc === "\n" || rc === "\r") break;
+          i++;
+        }
+        while (i < len && /[a-z]/i.test(code[i])) i++;
+        out += code.slice(rStart, i);
+        chunkStart = i;
+        canRegex = false;
+        prevChar = "/";
+        continue;
+      }
+    }
+    if (tplStack.length > 0) {
+      if (ch === "{") {
+        tplStack[tplStack.length - 1]++;
+      } else if (ch === "}") {
+        if (tplStack[tplStack.length - 1] === 0) {
+          out += replaceSegment(code.slice(chunkStart, i));
+          i++;
+          out += "}";
+          tplStack.pop();
+          chunkStart = i;
+          skipTemplateText();
+          if (i > chunkStart) {
+            out += code.slice(chunkStart, i);
+            chunkStart = i;
+          }
+          continue;
+        } else {
+          tplStack[tplStack.length - 1]--;
+        }
+      }
+    }
+    if (!/\s/.test(ch)) {
+      if (ch === "+" && code[i + 1] === "+") {
+        i += 2;
+        canRegex = false;
+        prevChar = "+";
+        continue;
+      }
+      if (ch === "-" && code[i + 1] === "-") {
+        i += 2;
+        canRegex = false;
+        prevChar = "-";
+        continue;
+      }
+      if (reRegexPrefix.test(ch)) {
+        canRegex = true;
+        prevChar = ch;
+      } else if (/[a-zA-Z_$]/.test(ch)) {
+        let j = i + 1;
+        while (j < len && /[\w$]/.test(code[j])) j++;
+        const word = code.slice(i, j);
+        canRegex = prevChar !== "." && kwRe.test(word);
+        prevChar = word[word.length - 1] || ch;
+        i = j;
+        continue;
+      } else {
+        canRegex = false;
+        prevChar = ch;
+      }
+    }
+    i++;
+  }
+  if (chunkStart < len) {
+    out += replaceSegment(code.slice(chunkStart));
+  }
+  return out;
+}
+
 interface ParsedProxyCookie {
   name: string;
   value: string;
@@ -3350,15 +3540,18 @@ function buildSpaProxyRuntimeScript(
           var PROXY_PREFIX = ${JSON.stringify(proxyPrefix)};
           var MODULE_PROXY_PREFIX = ${JSON.stringify(moduleProxyPrefix)};
           var realTop = window.parent;
+          var hasAboardHost = false;
           var isPortalFrame = false;
+          var tabRootWin = null;
           try {
             var walkWin = window;
-            for (var wd = 0; wd < 8; wd++) {
+            for (var wd = 0; wd < 10; wd++) {
               if (!walkWin.parent || walkWin.parent === walkWin) break;
               try {
                 if (walkWin.parent.__ABOARD_HOST__) {
                   realTop = walkWin.parent;
-                  isPortalFrame = true;
+                  hasAboardHost = true;
+                  isPortalFrame = wd === 0;
                   break;
                 }
               } catch(walkErr) {
@@ -3366,7 +3559,7 @@ function buildSpaProxyRuntimeScript(
               }
               walkWin = walkWin.parent;
             }
-            if (!isPortalFrame && window.parent === window.top && window.parent !== window) {
+            if (!hasAboardHost && window.parent === window.top && window.parent !== window) {
               realTop = window.parent;
               isPortalFrame = true;
             }
@@ -3375,6 +3568,34 @@ function buildSpaProxyRuntimeScript(
             isPortalFrame = false;
           }
 
+          if (isPortalFrame) {
+            window.__ABOARD_TAB_ROOT__ = true;
+            tabRootWin = window;
+          } else {
+            try {
+              var rw = window;
+              var lastSafeWin = window;
+              for (var rd = 0; rd < 10; rd++) {
+                if (!rw.__ABOARD_HOST__) lastSafeWin = rw;
+                if (rw.__ABOARD_TAB_ROOT__) {
+                  tabRootWin = rw;
+                  break;
+                }
+                if (!rw.parent || rw.parent === rw) break;
+                try {
+                  if (rw.parent.__ABOARD_HOST__) break;
+                } catch(pe) {
+                  break;
+                }
+                rw = rw.parent;
+              }
+              if (!tabRootWin) tabRootWin = lastSafeWin;
+            } catch(re) {
+              tabRootWin = window;
+            }
+          }
+
+          window.__ABOARD_TAB_ROOT_WIN__ = tabRootWin || window;
           window.__ABOARD_VIRTUAL_URL__ = VIRTUAL_URL;
 
           var targetObj = new URL(VIRTUAL_URL);
@@ -3509,7 +3730,7 @@ function buildSpaProxyRuntimeScript(
           var COOKIE_STORAGE_KEY = "__aboard_cookie_jar_v1__";
           var cookieJar = [];
           try {
-            if (isPortalFrame && realTop && Array.isArray(realTop.__ABOARD_COOKIE_JAR__)) {
+            if (hasAboardHost && realTop && Array.isArray(realTop.__ABOARD_COOKIE_JAR__)) {
               cookieJar = realTop.__ABOARD_COOKIE_JAR__;
             } else if (typeof sessionStorage !== "undefined") {
               var savedJar = sessionStorage.getItem(COOKIE_STORAGE_KEY);
@@ -3526,7 +3747,7 @@ function buildSpaProxyRuntimeScript(
               return c && c.name && (c.expiresAt === null || c.expiresAt === undefined || c.expiresAt > now);
             });
             try {
-              if (isPortalFrame && realTop) realTop.__ABOARD_COOKIE_JAR__ = cookieJar;
+              if (hasAboardHost && realTop) realTop.__ABOARD_COOKIE_JAR__ = cookieJar;
             } catch(e) {}
             try {
               if (typeof sessionStorage !== "undefined") {
@@ -3655,6 +3876,119 @@ function buildSpaProxyRuntimeScript(
             }
           } catch(e) {}
 
+          // Hook Document.prototype.referrer so nested iframes see their parent virtual URL (not proxyOrigin)
+          try {
+            if (typeof Document !== "undefined" && Document.prototype) {
+              var refDesc = Object.getOwnPropertyDescriptor(Document.prototype, "referrer");
+              if (refDesc && refDesc.get && refDesc.configurable) {
+                Object.defineProperty(Document.prototype, "referrer", {
+                  configurable: true,
+                  enumerable: refDesc.enumerable,
+                  get: function() {
+                    var nativeRef = "";
+                    try { nativeRef = refDesc.get.call(this) || ""; } catch(re) {}
+                    try {
+                      if (!isPortalFrame && window.parent && window.parent !== window) {
+                        var parentVirt = window.parent.__ABOARD_VIRTUAL_URL__;
+                        if (parentVirt && (!nativeRef || nativeRef.indexOf(proxyOrigin) === 0)) {
+                          return parentVirt;
+                        }
+                      }
+                      if (nativeRef && nativeRef.indexOf(proxyOrigin) === 0) {
+                        return unwrapProxiedUrl(nativeRef) === nativeRef ? "" : unwrapProxiedUrl(nativeRef);
+                      }
+                    } catch(e) {}
+                    return nativeRef;
+                  }
+                });
+              }
+            }
+          } catch(e) {}
+
+          // Hook MessageEvent.prototype.origin & Window.prototype.postMessage for cross-frame virtual origin checks
+          try {
+            if (typeof MessageEvent !== "undefined" && MessageEvent.prototype) {
+              var msgOriginDesc = Object.getOwnPropertyDescriptor(MessageEvent.prototype, "origin");
+              if (msgOriginDesc && msgOriginDesc.get && msgOriginDesc.configurable) {
+                Object.defineProperty(MessageEvent.prototype, "origin", {
+                  configurable: true,
+                  enumerable: msgOriginDesc.enumerable,
+                  get: function() {
+                    var realOrigin = msgOriginDesc.get.call(this);
+                    try {
+                      if (
+                        realOrigin === proxyOrigin &&
+                        this.source &&
+                        this.source !== window &&
+                        !this.source.__ABOARD_HOST__ &&
+                        this.source.__ABOARD_VIRTUAL_URL__
+                      ) {
+                        return new URL(this.source.__ABOARD_VIRTUAL_URL__).origin;
+                      }
+                    } catch(e) {}
+                    return realOrigin;
+                  }
+                });
+              }
+            }
+          } catch(e) {}
+
+          try {
+            var pmHost =
+              typeof Window !== "undefined" && Window.prototype && Object.getOwnPropertyDescriptor(Window.prototype, "postMessage")
+                ? Window.prototype
+                : window;
+            var pmDesc = Object.getOwnPropertyDescriptor(pmHost, "postMessage");
+            if (pmDesc && typeof pmDesc.value === "function" && (pmDesc.writable || pmDesc.configurable)) {
+              var nativePostMessage = pmDesc.value;
+              var wrappedPostMessage = function(message, targetOriginOrOpts, transfer) {
+                try {
+                  var virt = this && this.__ABOARD_VIRTUAL_URL__;
+                  if (virt) {
+                    var virtOrigin = new URL(virt).origin;
+                    if (typeof targetOriginOrOpts === "string" && targetOriginOrOpts !== "*" && targetOriginOrOpts !== "/") {
+                      var wantOrigin = new URL(targetOriginOrOpts, virt).origin;
+                      if (wantOrigin === virtOrigin && wantOrigin !== proxyOrigin) {
+                        if (arguments.length >= 3 && transfer !== undefined) {
+                          return nativePostMessage.call(this, message, proxyOrigin, transfer);
+                        }
+                        return nativePostMessage.call(this, message, proxyOrigin);
+                      }
+                    } else if (
+                      targetOriginOrOpts &&
+                      typeof targetOriginOrOpts === "object" &&
+                      typeof targetOriginOrOpts.targetOrigin === "string"
+                    ) {
+                      var toStr = targetOriginOrOpts.targetOrigin;
+                      if (toStr !== "*" && toStr !== "/") {
+                        var wantOptOrigin = new URL(toStr, virt).origin;
+                        if (wantOptOrigin === virtOrigin && wantOptOrigin !== proxyOrigin) {
+                          var nextOpts = Object.assign({}, targetOriginOrOpts, { targetOrigin: proxyOrigin });
+                          return nativePostMessage.call(this, message, nextOpts);
+                        }
+                      }
+                    }
+                  }
+                } catch(e) {}
+                if (arguments.length <= 1) return nativePostMessage.call(this, message);
+                if (arguments.length === 2 || transfer === undefined) {
+                  return nativePostMessage.call(this, message, targetOriginOrOpts);
+                }
+                return nativePostMessage.call(this, message, targetOriginOrOpts, transfer);
+              };
+              if (pmDesc.configurable) {
+                Object.defineProperty(pmHost, "postMessage", {
+                  configurable: true,
+                  enumerable: pmDesc.enumerable,
+                  writable: true,
+                  value: wrappedPostMessage
+                });
+              } else {
+                pmHost.postMessage = wrappedPostMessage;
+              }
+            }
+          } catch(e) {}
+
           // Intercept fetch
           if (typeof window.fetch === "function") {
             var nativeFetch = window.fetch.bind(window);
@@ -3750,15 +4084,43 @@ function buildSpaProxyRuntimeScript(
             }
           }
 
+          function unwrapProxiedUrl(rawUrl) {
+            if (!rawUrl || typeof rawUrl !== "string") return rawUrl;
+            try {
+              var u = new URL(rawUrl, proxyOrigin);
+              if (u.origin === proxyOrigin) {
+                if (u.pathname === "/api/proxy" || u.pathname === "/proxy") {
+                  var target = u.searchParams.get("url");
+                  if (target && /^https?:/i.test(target)) return target;
+                }
+                var mPrefix = u.pathname.indexOf("/api/m/") === 0 ? "/api/m/" : (u.pathname.indexOf("/m/") === 0 ? "/m/" : "");
+                if (mPrefix) {
+                  var rest = u.pathname.slice(mPrefix.length);
+                  var sl = rest.indexOf("/");
+                  if (sl > 0) {
+                    var proto = rest.slice(0, sl).toLowerCase();
+                    if (proto === "http" || proto === "https") {
+                      return proto + "://" + rest.slice(sl + 1) + u.search + u.hash;
+                    }
+                  }
+                }
+              }
+            } catch(e) {}
+            return rawUrl;
+          }
+
           // Intercept dynamic <script>, <iframe>, <img>, <link> src/href properties
-          function patchUrlProp(Proto, propName, shouldRewriteFn) {
+          function patchUrlProp(Proto, propName, shouldRewriteFn, unwrapOnGet) {
             if (!Proto) return;
             var desc = Object.getOwnPropertyDescriptor(Proto, propName);
             if (!desc || !desc.set || !desc.get || !desc.configurable) return;
             Object.defineProperty(Proto, propName, {
               configurable: true,
               enumerable: desc.enumerable,
-              get: function() { return desc.get.call(this); },
+              get: function() {
+                var raw = desc.get.call(this);
+                return unwrapOnGet ? unwrapProxiedUrl(raw) : raw;
+              },
               set: function(val) {
                 try {
                   var nextVal = shouldRewriteFn(this, val);
@@ -3805,12 +4167,12 @@ function buildSpaProxyRuntimeScript(
             if (!val) return val;
             var isMod = String(el.type || "").toLowerCase() === "module";
             return toProxiedUrl(val, isMod);
-          });
+          }, true);
 
           patchUrlProp(typeof HTMLIFrameElement !== "undefined" ? HTMLIFrameElement.prototype : null, "src", function(el, val) {
             if (!val) return val;
             return toProxiedUrl(val, false);
-          });
+          }, true);
 
           patchUrlProp(typeof HTMLImageElement !== "undefined" ? HTMLImageElement.prototype : null, "src", function(el, val) {
             if (!val) return val;
@@ -4265,12 +4627,15 @@ function rewriteProxyHtmlDocument(
             .replace(/(?:^|\s)integrity=(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
             .replace(/(?:^|\s)nonce=(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
           let finalRest = rest;
-          if (isModule) {
+          if (isJs) {
             const closeIdx = rest.toLowerCase().lastIndexOf("</script>");
             if (closeIdx > 0) {
               const jsBody = rest.slice(0, closeIdx);
               const closeTag = rest.slice(closeIdx);
-              finalRest = `${rewriteEsModuleSpecifiers(jsBody, finalUrl, moduleProxyPrefix, true)}${closeTag}`;
+              const withModules = isModule
+                ? rewriteEsModuleSpecifiers(jsBody, finalUrl, moduleProxyPrefix, true)
+                : jsBody;
+              finalRest = `${rewriteWindowTopRefs(withModules)}${closeTag}`;
             }
           }
           result += `<script${attrs}>${finalRest}`;
@@ -4401,14 +4766,16 @@ app.use("/api/m", async (req, res) => {
     if (ct.includes("javascript") || ct.includes("ecmascript")) {
       const js = await upstream.text();
       const modPrefix = selfOrigin ? `${selfOrigin}/api/m/` : "/api/m/";
-      return res.send(rewriteEsModuleSpecifiers(js, upstream.url || targetUrl, modPrefix, false));
+      return res.send(rewriteWindowTopRefs(rewriteEsModuleSpecifiers(js, upstream.url || targetUrl, modPrefix, false)));
     }
 
     const buf = Buffer.from(await upstream.arrayBuffer());
     return res.send(buf);
   } catch (err: any) {
     clearTimeout(timeoutId);
-    return res.status(502).send(`Module proxy error: ${err?.message || "Unknown error"}`);
+    const causeMsg = err?.cause?.message || err?.message || "Unknown error";
+    console.warn(`[module-proxy] ${targetUrl} failed: ${causeMsg}`);
+    return res.status(502).send(`Module proxy error: ${causeMsg}`);
   }
 });
 
@@ -4521,6 +4888,7 @@ app.all("/api/proxy", async (req, res) => {
 
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 25000);
+    try {
 
     const hasBody = !["GET", "HEAD", "OPTIONS"].includes(req.method.toUpperCase());
     const skipReqHeaders = new Set([
@@ -4682,6 +5050,12 @@ app.all("/api/proxy", async (req, res) => {
     } else if (contentType.includes("text/css")) {
       const css = await response.text();
       res.send(rewriteCssUrls(css, finalUrl, proxyPrefix));
+    } else if (
+      (contentType.includes("javascript") || contentType.includes("ecmascript")) &&
+      !/\.(?:br|gz|wasm|data)(?:$|\?)/i.test(finalUrl)
+    ) {
+      const js = await response.text();
+      res.send(rewriteWindowTopRefs(js));
     } else if (response.body) {
       if (contentType.includes("text/event-stream")) {
         res.setHeader("Cache-Control", "no-cache, no-transform");
@@ -4689,8 +5063,8 @@ app.all("/api/proxy", async (req, res) => {
       }
       res.flushHeaders?.();
       const nodeStream = Readable.fromWeb(response.body as any);
-      nodeStream.on("error", (streamErr) => {
-        console.error("Proxy stream error:", streamErr);
+      nodeStream.on("error", (streamErr: any) => {
+        console.warn("[proxy] stream error:", streamErr?.message || String(streamErr));
         if (!res.headersSent) {
           res.status(502).end();
         } else {
@@ -4706,12 +5080,42 @@ app.all("/api/proxy", async (req, res) => {
     } else {
       res.end();
     }
+    } finally {
+      clearTimeout(timeoutId);
+    }
   } catch (err: any) {
-    console.error("Proxy Error:", err);
-    res.status(500).send(`<html><body style="background:#0c0c0d;color:#fbfbfe;font-family:sans-serif;padding:24px;text-align:center;">
-      <h3 style="color:#ff5555;">プロキシ接続エラー</h3>
-      <p style="font-size:14px;color:#bfbfc9;">指定されたURL: <code style="background:#1c1b22;padding:2px 6px;border-radius:4px;">${escapeHtml(targetUrl)}</code></p>
-      <p style="font-size:12px;color:#7c7c82;">エラー原因: ${escapeHtml(err.message)}</p>
+    const causeCode = String(err?.cause?.code || err?.code || "");
+    const causeMsg = String(err?.cause?.message || err?.message || "Unknown error");
+    const isTimeout =
+      err?.name === "AbortError" ||
+      causeCode === "UND_ERR_CONNECT_TIMEOUT" ||
+      causeCode === "ETIMEDOUT" ||
+      /timeout/i.test(causeMsg);
+    const isNetworkErr = isTimeout || causeCode.startsWith("UND_ERR_") || err?.message === "fetch failed";
+    const status = isTimeout ? 504 : isNetworkErr ? 502 : 500;
+    console.warn(`[proxy] ${req.method} ${targetUrl} failed (${status}): ${causeCode || err?.name || "Error"} - ${causeMsg}`);
+
+    if (res.headersSent) {
+      return res.end();
+    }
+
+    const dest = String(req.headers["sec-fetch-dest"] || "").toLowerCase();
+    const accept = String(req.headers.accept || "").toLowerCase();
+    const wantsHtml = req.method === "GET" && (dest === "iframe" || dest === "document" || accept.includes("text/html"));
+    if (!wantsHtml) {
+      return res.status(status).type("text/plain; charset=utf-8").send(`Proxy Error (${status}): ${causeMsg}`);
+    }
+
+    const title = isTimeout ? "接続タイムアウト" : "プロキシ接続エラー";
+    const desc = isTimeout
+      ? "対象のサーバーへの接続がタイムアウトしました。サーバーが応答しないか、一時的にアクセスが制限されている可能性があります。"
+      : `対象のサイトへ接続できませんでした（${escapeHtml(causeMsg)}）。`;
+    res.status(status).send(`<html><body style="background:#0c0c0d;color:#fbfbfe;font-family:sans-serif;padding:24px;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;box-sizing:border-box;">
+      <div style="max-width:520px;width:100%;background:#1c1b22;border:1px solid #2b2a33;border-radius:12px;padding:28px;text-align:center;">
+        <h3 style="color:#ff5555;margin:0 0 12px 0;">${title}</h3>
+        <p style="font-size:14px;color:#bfbfc9;line-height:1.6;margin:0 0 16px 0;">${desc}</p>
+        <p style="font-size:12px;color:#7c7c82;word-break:break-all;">URL: <code style="background:#2b2a33;padding:2px 6px;border-radius:4px;">${escapeHtml(targetUrl)}</code></p>
+      </div>
     </body></html>`);
   }
 });
